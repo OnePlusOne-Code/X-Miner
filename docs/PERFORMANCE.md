@@ -1005,3 +1005,31 @@ Found and fixed on these rigs:
 Benchmarks of 20 s report fewer DAG-algorithm shares than expected (start-up effect); over 120 s an RTX 3080 found
 78 / 77 expected (KawPow) and 69 / 78 (ProgPowZ), so no shares are lost.
 
+## nebhash (NEB)
+
+0.5.0b (2026-12-01). One attempt = BLAKE3 of the header, ChaCha8 for 16 sample indices, the sum of 16 per-sample
+gradients (1,360 conv entries, the 768 x 32 layer as an outer product of errors and inputs, the 32 x 2 output layer),
+clipped to +-256, folded into 8 digest lanes, and BLAKE3(digest || key). Per model the host builds one row per sample.
+
+Measured with `--benchmark` on a live 2Miners model (20-30 s, target 2^232; an easy target makes the benchmark measure
+the CPU re-checks instead of the GPU):
+
+| GPU | Kepler slot | TESS slot | Power |
+|---|---|---|---|
+| RX 9070 XT, stock | 40.0 MH/s | 36.4 MH/s | 338 W |
+| RX 9070 XT, 70% power | 36.4 MH/s | 33.2 MH/s | 237 W |
+| RTX 3060, 100 W limit | 7.82 MH/s | 7.72 MH/s | 99 W |
+| RTX 3060, official CUDA table kernel (SilasEigen/neb, random data) | 1.73 MH/s | | |
+
+What made the difference on the RTX 3060 (100 W, memory- and integer-bound):
+- Rows of 1.9 KB instead of 3.6 KB: conv gradients as int8 (73-85% of them are zero, 99.7% fit in int8) with a per-row
+  escape list for the rest, layer-5/6 errors and inputs as 4-bit nibbles (they are -8..7). 2.8 -> 5.3 MH/s.
+- Row offsets and the key in shared memory (95 -> 56 registers, no stack for the row pointers), three input pairs per
+  pass so each layer-5 error is read once per pass, the kf subtraction folded into one formula, 8 attempts per block.
+- Layer-5 rows whose 16 errors are all zero (6-14 of 32 per attempt) are skipped; their digest part is a constant.
+
+Tried and reverted (slower on the RTX 3060): a sparse bitmap for the conv gradients (fewer bytes, but divergent
+decoding), and precomputing the layer-5 rows that have a single contributing sample (bigger rows, extra shuffles).
+On the RX 9070 XT the 64 MB Infinity Cache holds most of a table; the 3.6 KB layout ran 13.3 MH/s there against 16.7
+for the compact one on the same (old, easy-target) benchmark.
+

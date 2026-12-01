@@ -18,7 +18,8 @@
 param([string]$HipClang = "", [string[]]$AmdArchs = @("gfx1201", "gfx1200", "gfx1102", "gfx1101", "gfx1100", "gfx1034", "gfx1032",
                                  "gfx1031", "gfx1030", "gfx1012", "gfx1011", "gfx1010",
                                  "gfx12-generic", "gfx11-generic", "gfx10-3-generic", "gfx10-1-generic"), [string[]]$NvArchs = @("sm_86", "sm_89"),
-      [string[]]$NvPtx = @("compute_80", "compute_61"), [string[]]$NvPtxPearl = @("compute_75"), [string]$Nvcc = "", [string]$Nvcc13 = "", [switch]$NoPtx, [string]$CuAssembler = $env:XM_CUASSEMBLER)
+      [string[]]$NvPtx = @("compute_80", "compute_61"), [string[]]$NvPtxPearl = @("compute_75"), [string]$Nvcc = "", [string]$Nvcc13 = "", [switch]$NoPtx, [string]$CuAssembler = $env:XM_CUASSEMBLER,
+      [string[]]$Only = @())
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $root "kernels\prebuilt"
@@ -38,6 +39,7 @@ $ccbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" -ErrorActio
 # generated SASS from tools/ngen (see tools/ngen/README.md); nexatab is nexa's prebuilt comb-table builder.
 $rtcOnly = @("prebuilt", "nexa", "c29")
 $dirs = Get-ChildItem (Join-Path $root "kernels") -Directory | Where-Object { $rtcOnly -notcontains $_.Name }
+if ($Only.Count) { $dirs = $dirs | Where-Object { $Only -contains $_.Name } }  # -Only neb,pearl: rebuild just these
 foreach ($dir in $dirs) {
   $algo = $dir.Name
   $cu = Join-Path $dir.FullName "$algo.cu"

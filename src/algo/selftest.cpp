@@ -20,6 +20,8 @@
 #include "algo/nexa/nexa_gpu.hpp"
 #include "algo/beam/beam_gpu.hpp"
 #include "algo/c29/c29_gpu.hpp"
+#include "algo/neb/dataset.hpp"
+#include "algo/neb/neb_gpu.hpp"
 #include "algo/noid/noid_gpu.hpp"
 #include "algo/octopus/octopus_gpu.hpp"
 #include "algo/pearl/pearl_gpu.hpp"
@@ -109,6 +111,95 @@ bool noid_check(gpu::Device& dev, std::string& detail) {
                 static_cast<unsigned long long>(eng.cpu_rejects()), ms_since(t0));
   detail = buf;
   return shares.size() >= 128 && shares.size() <= 512 && eng.cpu_rejects() == 0;
+}
+
+// NEB: for each model (initial, all 7, all -8, alternating on the synthetic test dataset, and both slots of
+// neb-datasets.bin when it is next to the executable), the GPU hit set of 1,024 nonces at bounds taken at five ranks of
+// the CPU reference tickets equals the CPU set, and 4 exact-ticket bounds hit while ticket - 1 does not.
+bool neb_check(gpu::Device& dev, std::string& detail) {
+  auto t0 = std::chrono::steady_clock::now();
+  neb::Engine eng(dev, 0x0eb5e1f7);
+  if (!eng.init(detail)) return false;
+  constexpr uint32_t kN = 1024;
+  const auto syn = neb::synthetic_dataset(2048);
+  struct Case {
+    std::string name;
+    neb::DatasetView ds;
+    neb::Model m;
+  };
+  std::vector<Case> cases;
+  const neb::DatasetView sv{syn.data(), 2048};
+  {
+    Case c{"initial", sv, {}};
+    uint8_t seed[32] = {9};
+    neb::init_model(seed, c.m);
+    cases.push_back(c);
+    const char* names[3] = {"all 7", "all -8", "alternating"};
+    for (int x = 0; x < 3; ++x) {
+      Case e{names[x], sv, {}};
+      for (int f = 0; f < neb::kWeights; ++f) e.m.w[f] = int8_t(x == 0 ? 7 : x == 1 ? -8 : (f % 2 ? 7 : -8));
+      cases.push_back(e);
+    }
+  }
+  neb::Datasets real;
+  std::string why;
+  if (real.load(neb::default_dataset_path(), why))
+    for (int s = 0; s < 2; ++s) {
+      Case c{s ? "TESS slot" : "Kepler slot", {}, {}};
+      real.view(s, c.ds);
+      uint8_t seed[32] = {uint8_t(s + 1)};
+      neb::init_model(seed, c.m);
+      cases.push_back(c);
+    }
+  std::array<uint8_t, 80> header{};
+  for (int i = 0; i < 80; ++i) header[i] = uint8_t(i * 37 + 11);
+  auto le = [](const neb::H32& a, const neb::H32& b) {
+    for (int i = 31; i >= 0; --i)
+      if (a[i] != b[i]) return a[i] < b[i];
+    return true;
+  };
+  for (const auto& c : cases) {
+    if (!eng.set_model(c.m, c.ds, detail)) return false;
+    std::vector<neb::H32> t(kN);
+    for (uint32_t k = 0; k < kN; ++k) {
+      auto h = header;
+      std::memcpy(h.data() + 76, &k, 4);
+      const auto key = blake3::hash(h.data(), 80);
+      t[k] = neb::attempt(c.m, c.ds, key.data()).ticket;
+    }
+    auto sorted = t;
+    std::sort(sorted.begin(), sorted.end(), [&](const neb::H32& a, const neb::H32& b) { return le(a, b) && a != b; });
+    for (uint32_t rank : {0u, 3u, 50u, 255u, kN - 1}) {
+      std::vector<uint32_t> got;
+      if (!eng.scan(header, 0, kN, sorted[rank], got, detail)) return false;
+      std::vector<uint32_t> want;
+      for (uint32_t k = 0; k < kN; ++k)
+        if (le(t[k], sorted[rank])) want.push_back(k);
+      std::sort(got.begin(), got.end());
+      if (got != want) {
+        detail = c.name + ": " + std::to_string(got.size()) + " GPU hits instead of " + std::to_string(want.size()) +
+                 " at rank " + std::to_string(rank) + " (1 wrong results)";
+        return false;
+      }
+    }
+    for (uint32_t k = 0; k < 4; ++k) {
+      neb::H32 below = t[k];
+      int i = 0;
+      while (i < 32 && below[i] == 0) below[i++] = 0xFF;
+      if (i < 32) below[i]--;
+      std::vector<uint32_t> at, under;
+      if (!eng.scan(header, k, 1, t[k], at, detail) || !eng.scan(header, k, 1, below, under, detail)) return false;
+      if (at.size() != 1 || !under.empty()) {
+        detail = c.name + ": exact ticket of nonce " + std::to_string(k) + " (1 wrong results)";
+        return false;
+      }
+    }
+  }
+  char buf[128];
+  std::snprintf(buf, sizeof buf, "%zu models x %u nonces equal to the CPU reference (%.0f ms)", cases.size(), kN,
+                ms_since(t0));
+  detail = buf;
+  return true;
 }
 
 // BLAKE2b: 2^24 nonces of a random header against target 2^240 (about 256 hits expected). Every GPU hit is re-hashed
@@ -588,7 +679,7 @@ int run_selftest(const std::vector<gpu::DeviceInfo>& devices, const std::vector<
     const char* algo;
     bool (*fn)(gpu::Device&, std::string&);
   };
-  const Check checks[] = {{"pearlhash", pearl_check}, {"noid", noid_check}, {"blake2b", blake2b_check}, {"quantus", quantus_check}, {"kawpow", kawpow_check}, {"firopow", firopow_check}, {"evrprogpow", evrmore_check}, {"meowpow", meowpow_check}, {"progpow-epic", epic_check}, {"progpowz", zano_check}, {"etchash", etchash_check}, {"autolykos2", autolykos_check}, {"octopus", octopus_check}, {"fishhash", fishhash_check}, {"karlsenhashv2", karlsen_check}, {"xelishashv3", xelis_check}, {"qhash", qhash_check}, {"nexapow", nexa_check}, {"cuckaroo29", c29_check}, {"beamhash3", beam_check}};
+  const Check checks[] = {{"pearlhash", pearl_check}, {"noid", noid_check}, {"blake2b", blake2b_check}, {"quantus", quantus_check}, {"kawpow", kawpow_check}, {"firopow", firopow_check}, {"evrprogpow", evrmore_check}, {"meowpow", meowpow_check}, {"progpow-epic", epic_check}, {"progpowz", zano_check}, {"etchash", etchash_check}, {"autolykos2", autolykos_check}, {"octopus", octopus_check}, {"fishhash", fishhash_check}, {"karlsenhashv2", karlsen_check}, {"xelishashv3", xelis_check}, {"qhash", qhash_check}, {"nexapow", nexa_check}, {"cuckaroo29", c29_check}, {"beamhash3", beam_check}, {"nebhash", neb_check}};
   for (size_t i = 0; i < devices.size(); ++i) {
     const size_t id = i < ids.size() ? ids[i] : i;
     auto dev = gpu::open(devices[i]);

@@ -19,6 +19,15 @@ stage="dist/$name"
 rm -rf "$stage"
 mkdir -p "$stage"
 cp "$build"/x-miner LICENSE NOTICE THIRD_PARTY.md README.md "$stage/"
+# NEB's dataset file (nebhash), from the NEB project's v1.0.12 release, checked against its SHA-256.
+neb_ds="dist/cache/neb-datasets.bin"
+neb_sha=57e22a4b8aacecb2ebae62f76307ddccb04198ed5c4ba15c1dee90ca7a7c2174
+if [ ! -f "$neb_ds" ]; then
+  mkdir -p dist/cache
+  curl -fsSL -o "$neb_ds" https://github.com/SilasEigen/neb/releases/download/v1.0.12/neb-datasets.bin
+fi
+echo "$neb_sha  $neb_ds" | sha256sum -c - >/dev/null || { echo "error: $neb_ds does not match the NEB v1.0.12 dataset" >&2; exit 1; }
+cp "$neb_ds" "$stage/"
 # NVRTC for KawPow on NVIDIA (the driver does not include it): NVRTC_DIR=<cuda>/lib64. AMD uses ROCm's libhiprtc.
 nvrtc() { [ -n "$NVRTC_DIR" ] && cp -L "$NVRTC_DIR"/libnvrtc.so.1[0-9] "$NVRTC_DIR"/libnvrtc-builtins.so.1[0-9].[0-9]* "$1/"; }
 nvrtc "$stage" || echo "warning: NVRTC_DIR not set: KawPow will not run on NVIDIA from this package"
@@ -48,7 +57,7 @@ cat "dist/$name.tar.gz.sha256"
 hive="dist/hiveos/x-miner-$version"
 rm -rf dist/hiveos
 mkdir -p "$hive"
-cp "$build"/x-miner LICENSE NOTICE THIRD_PARTY.md "$hive/"
+cp "$build"/x-miner LICENSE NOTICE THIRD_PARTY.md "$neb_ds" "$hive/"
 nvrtc "$hive" || true
 hip "$hive" || true
 for f in launchers/hiveos/*; do tr -d '\r' < "$f" > "$hive/$(basename "$f")"; done

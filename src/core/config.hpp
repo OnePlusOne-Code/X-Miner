@@ -29,6 +29,7 @@ struct Config {
   uint16_t api_port = 21550;
   bool color = true;
   std::string log_file;
+  std::string neb_dataset;  // --neb-dataset: neb-datasets.bin (default: next to the executable)
   // Per-GPU settings: one value for every selected GPU, or a comma list in --gpu-id order ("-" = leave alone).
   std::vector<std::string> intensity;  // work size per launch; empty / 0 = auto (see usage())
   std::vector<std::string> cclock, mclock, coffset, moffset, plimit;  // MHz / MHz / MHz / MHz / W or N%

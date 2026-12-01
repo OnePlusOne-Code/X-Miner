@@ -19,4 +19,8 @@ cpp-kawpow (https://github.com/RavenCommunity/cpp-kawpow), based on ethash by Pa
 Beam (https://github.com/BeamMW/beam, Copyright 2018-2020 The Beam Team): the BeamHash III verifier and solver
 logic (ported from 3rdparty/crypto/beamHashIII_impl.cpp), Beam's stratum messages and packed difficulty.
 
+NEB (https://github.com/SilasEigen/neb, Apache-2.0): the nebhash v2 reference (ported from pow/ref/nebhash2.c,
+chacha8.c and shares.c), its test vectors and the synthetic test dataset rule. The release packages include NEB's
+dataset file neb-datasets.bin unmodified; its TESS signals are from Astronet-Triage-v2 (Tey et al. 2023, CC BY 4.0).
+
 It also includes code and data under ISC, MIT, CC0 and Apache-2.0 licences listed in THIRD_PARTY.md.

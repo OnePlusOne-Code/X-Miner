@@ -47,6 +47,8 @@ inline constexpr FeeTarget kFeeTargets[] = {
     {"octopus", "cfx-us.kryptex.network:7027", "krxY9VNKGD", "xminer-fee", kFeePercent},
     {"fishhash", "", "", "", 0.0},  // Kryptex delisted Iron Fish (2026-11-10): no fee pool, no fee
     {"karlsenhashv2", "pool.woolypooly.com:3132", "karlsen:qqw709h9d6aagh8gvhrv63weq96tys6g89urtvfya4shfa54gc89sh8ux3nk4", "xminer-fee", kFeePercent},
+    // NEB: the fee login is authorized on the user's own session first (pool/neb_pool.cpp); this pool is the fallback.
+    {"nebhash", "stratum+ssl://neb.2miners.com:19494", "neb1k5d3qsuejv8wtq0d2asmmtrse8a7cqjzd9ucvh4zpx5feu4zrxgs6v05hy", "xminer-fee", kFeePercent},
     {"progpow-epic", "epic.pool-pay.com:3333", "esWj6iMYQV6TjhYphEMhLN9qe7BpKY9LUHtG4XZM6f7BJ6fYTxC3@epicbox.epiccash.com", "xminer-fee", kFeePercent},
     {"progpowz", "us.zano.herominers.com:1110", "ZxDHDLAjf3oQVk6nCF7Cjcaa4cMeZsMjybGjUwrMG5jFDJidCTSLQPQ7ixTmEYGnSbESR1vTQrFjr6yHGx7PUZ8U2HYcrgjjX", "xminer-fee", kFeePercent},
     {"autolykos2", "erg-us.kryptex.network:7021", "krxY9VNKGD", "xminer-fee", kFeePercent},

@@ -1,6 +1,7 @@
 // Epic Cash stratum (the node's servers/src/mining/stratumserver.rs, relayed 1:1 by epic.pool-pay.com:3333, probed
 // 2026-10-28) for ProgPoW 0.9.2. Newline-delimited JSON-RPC with named params; replies echo the method:
 //   -> login {login, pass, agent}            <- "ok"      login: address[@epicbox.epiccash.com][+worker]
+//      (Rabid Mining, 2026-11-25: refuses "+", takes address[@epicbox.epiccash.com].worker; EpicPool retries with ".")
 //   -> getjobtemplate {algorithm: progpow}   <- the job (also pushed as method "job", id "Stratum")
 //      job: {height, job_id, pre_pow (hex), difficulty: [[algo, share difficulty], ...], algorithm, ...}
 //      ProgPoW header hash = Keccak-256(pre_pow); share target = (2^256 - 1) / the "progpow" difficulty
@@ -65,6 +66,9 @@ class EpicPool {
   net::TcpLine conn_;
   kawpow::Job job_;
   bool have_job_ = false, authorized_ = false;
+  bool algo_gate_ = false;  // the pool refused a share with "Wrong algorithm": mine only jobs whose block is ProgPoW
+  std::string job_algo_;    // the current job's "algorithm" (on Rabid Mining: the block's algorithm)
+  bool worker_dot_ = false;  // the pool refused address+worker; the login now uses address.worker
   std::atomic<uint64_t> version_{0};
   double last_difficulty_ = 0;
   std::deque<std::string> live_jobs_;  // "height:job_id" of the current height, in arrival order

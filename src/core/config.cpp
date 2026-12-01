@@ -217,6 +217,9 @@ std::optional<std::string> parse_args(int argc, char** argv, Config& c) {
     } else if (a == "--gpu-resume-temperature" || a == "--temp-start") {
       if (!(v = value())) return a + " needs a value";
       if (auto e = parse_gpu_list(*v, 20, 115, false, c.resume_temp)) return a + ": " + *e;
+    } else if (a == "--neb-dataset") {
+      if (!(v = value())) return a + " needs a path";
+      c.neb_dataset = *v;
     } else if (a == "--benchmark-time") {
       long n = 0;
       if (!(v = value()) || !parse_int(*v, 5, 86400, n)) return a + " needs seconds (5-86400)";
@@ -263,6 +266,7 @@ std::string usage() {
        "Tools\n"
        "  --list-devices             show GPUs and whether each algorithm supports them\n"
        "  --list-algorithms          show supported algorithms\n"
+       "  --neb-dataset <path>       nebhash: the network's neb-datasets.bin (default: next to x-miner)\n"
        "  --benchmark                hash locally without a pool for --benchmark-time seconds (default 60)\n"
        "  --selftest                 check every GPU kernel against the CPU reference and exit\n"
        "  --version, --help\n\n"

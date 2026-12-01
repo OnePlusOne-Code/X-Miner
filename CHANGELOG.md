@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0b (2026-12-01)
+
+- New coin: **NEB (Neural Engine Byte)**, `--algorithm nebhash` (aliases `neb`, `nebhashv2`, `kep1`), on NVIDIA
+  (Pascal and newer) and AMD (RDNA1-4), with our own kernel. An attempt is one integer training step of the chain's
+  KEP1 network on 16 samples; for every block's model the miner builds a table of per-sample factors (about 0.2-0.4 s)
+  and the GPU sums 16 rows per attempt. RX 9070 XT 40.0 / 36.4 MH/s (Kepler / TESS slot) at 338 W, 36.4 / 33.2 at
+  70% power; RTX 3060 7.8 / 7.7 MH/s at 99 W, 4.5x the official CUDA table kernel (1.73 MH/s). Every share is
+  re-checked with the CPU reference, which matches the NEB project's published vectors bit for bit.
+- NEB pool protocol `neb-pool/1` (2Miners, Luckypool, the NEB solo bridge), over TLS or plain TCP. The dataset file
+  `neb-datasets.bin` ships in the packages (`--neb-dataset` to point elsewhere) and is checked against the pool's
+  dataset hash: a pool on another dataset gets no work and a clear message.
+- The NEB dev fee (1%) first authorizes the fee login on your own pool session, as the NEB pool protocol provides,
+  so fee windows keep your pool's difficulty; a pool that refuses it gets a separate fee connection to 2Miners.
+- Epic Cash on Rabid Mining: the login is retried as `address.worker` when a pool refuses `address+worker`, and on a
+  pool that takes ProgPoW shares only during ProgPoW blocks the miner idles through RandomX and Cuckoo blocks instead
+  of sending shares the pool rejects ("Wrong algorithm").
+- `start-neb-2miners.bat` / `.sh` launchers.
+
 ## 0.5.0 (2026-11-18)
 
 - Nexa on AMD: the comb's point additions use XYZZ coordinates (8 multiplies + 2 squarings instead of 8 + 3), and the

@@ -31,6 +31,16 @@ if (-not ($rtc | Where-Object Name -like 'nvrtc64_*')) { Write-Warning "NVRTC no
 if (-not ($rtc | Where-Object Name -like 'hiprtc0*')) { Write-Warning "hipRTC not found (HIP_PATH): KawPow will not run on AMD" }
 $rtc | ForEach-Object { Copy-Item $_.FullName $stage; "runtime compiler: $($_.Name)" }
 foreach ($f in 'LICENSE', 'NOTICE', 'THIRD_PARTY.md', 'README.md') { Copy-Item $f $stage }
+# NEB's dataset file (nebhash), from the NEB project's v1.0.12 release, checked against its SHA-256.
+$nebDs = Join-Path $root 'dist\cache\neb-datasets.bin'
+if (-not (Test-Path $nebDs)) {
+  New-Item -ItemType Directory -Force (Split-Path $nebDs) | Out-Null
+  Invoke-WebRequest -UseBasicParsing 'https://github.com/SilasEigen/neb/releases/download/v1.0.12/neb-datasets.bin' -OutFile $nebDs
+}
+if ((Get-FileHash $nebDs -Algorithm SHA256).Hash.ToLower() -ne '57e22a4b8aacecb2ebae62f76307ddccb04198ed5c4ba15c1dee90ca7a7c2174') {
+  throw "$nebDs does not match the NEB v1.0.12 dataset"
+}
+Copy-Item $nebDs $stage
 # Launchers with CRLF line endings whatever the checkout settings.
 Get-ChildItem launchers\windows\*.bat | ForEach-Object {
   $text = [IO.File]::ReadAllText($_.FullName) -replace "`r?`n", "`r`n"

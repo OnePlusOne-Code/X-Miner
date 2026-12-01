@@ -54,3 +54,321 @@ TEST(login_join) {
   CHECK_EQ(join_login("karlsen:qq", ""), std::string("karlsen:qq"));
   CHECK_EQ(join_login("me@mail.com", "rig1"), std::string("me@mail.com"));  // an e-mail login is left alone
 }
+
+// ---- NEB neb-pool/1 (captured 2miners session, tests/vectors/neb_2miners_session.txt) ----
+#include <fstream>
+
+#include "algo/neb/dataset.hpp"
+#include "pool/neb_pool.hpp"
+
+namespace {
+
+struct NebHarness {
+  struct Result {
+    bool ok;
+    std::string err, job;
+    int tag;
+  };
+  std::vector<Result> results;
+  uint32_t unix_t = 1796102100;  // before the fixture jobs' expiry (1796102319..379)
+  double mono_t = 0;
+  NebPool pool;
+  NebHarness()
+      : pool({{"neb.example", 1, false}}, "WALLET.rig", "x",
+             [this](bool ok, const std::string& e, const std::string& j, int tag, double) {
+               results.push_back({ok, e, j, tag});
+             }) {
+    pool.set_clock_for_test([this] { return unix_t; }, [this] { return mono_t; });
+  }
+  void feed_fixture(size_t max_lines = 1000) {
+    std::ifstream f(std::string(XM_TEST_VECTORS) + "/neb_2miners_session.txt");
+    std::string l;
+    for (size_t i = 0; i < max_lines && std::getline(f, l); ++i) pool.handle_line_for_test(l);
+  }
+};
+
+std::vector<std::string> neb_fixture_lines() {
+  std::ifstream f(std::string(XM_TEST_VECTORS) + "/neb_2miners_session.txt");
+  std::vector<std::string> v;
+  std::string l;
+  while (std::getline(f, l)) v.push_back(l);
+  return v;
+}
+
+std::string notify_line(const std::string& id, bool clean, const std::string& wh = "") {
+  auto m = nlohmann::json::parse(neb_fixture_lines()[4]);
+  m["params"][0]["job_id"] = id;
+  m["params"][0]["clean"] = clean;
+  if (!wh.empty()) m["params"][0]["weights_hash"] = wh;
+  return m.dump();
+}
+
+neb::Share neb_share(const std::string& job, uint8_t ticket_top) {
+  neb::Share s;
+  s.job_id = job;
+  for (int i = 0; i < 12; ++i) s.en2[i] = uint8_t(i);
+  s.time = 5;
+  s.nonce = 7;
+  s.ticket[31] = ticket_top;
+  return s;
+}
+
+}  // namespace
+
+TEST(neb_pool_parses_2miners_session) {
+  NebHarness h;
+  h.feed_fixture();
+  CHECK_EQ(h.pool.dataset_hash(), std::string(neb::kMainnetDatasetHash));
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(h.pool.job(j, v));
+  CHECK_EQ(j.id, std::string("6edb"));
+  CHECK_EQ(j.slot, 0);
+  CHECK_EQ(j.extranonce1.size(), size_t(4));
+  CHECK_EQ(int(j.extranonce1[2]), 0x1a);
+  CHECK_EQ(int(j.pool_target[27]), 0xff);  // ff..ff 00000000: top 4 bytes zero
+  CHECK_EQ(int(j.pool_target[28]), 0);
+  neb::Model m;
+  int slot = -1;
+  CHECK(h.pool.model(j.weights_hash, m, slot));
+  CHECK_EQ(slot, 0);
+  CHECK(neb::weights_hash(m) == j.weights_hash);
+}
+
+TEST(neb_pool_rejects_bad_model) {
+  NebHarness h;
+  auto lines = neb_fixture_lines();
+  auto bad = nlohmann::json::parse(lines[3]);
+  std::string wh = bad["params"][1];
+  wh[0] = wh[0] == '0' ? '1' : '0';
+  bad["params"][1] = wh;
+  for (size_t i = 0; i < 3; ++i) h.pool.handle_line_for_test(lines[i]);
+  h.pool.handle_line_for_test(bad.dump());
+  h.pool.handle_line_for_test(notify_line("x1", true, wh));
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(!h.pool.job(j, v));  // the job names a model whose hash did not verify
+}
+
+TEST(neb_pool_set_target_applies_to_later_jobs) {
+  NebHarness h;
+  auto lines = neb_fixture_lines();
+  for (size_t i = 0; i < 5; ++i) h.pool.handle_line_for_test(lines[i]);  // ..., set_target A, model, notify 6ed9
+  h.pool.handle_line_for_test(R"({"id":null,"method":"mining.set_target",)"
+                              R"("params":["00000000000000000000000000000000000000000000000000000000ffff0000"]})");
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(h.pool.job(j, v));
+  CHECK_EQ(int(j.pool_target[0]), 0xff);  // still target A
+  h.pool.handle_line_for_test(notify_line("later", false));
+  CHECK(h.pool.job(j, v));
+  CHECK_EQ(j.id, std::string("later"));
+  CHECK_EQ(int(j.pool_target[0]), 0);  // target B
+  CHECK_EQ(int(j.pool_target[29]), 0xff);
+}
+
+TEST(neb_pool_clean_drops_old_jobs) {
+  NebHarness h;
+  h.feed_fixture(5);  // up to job 6ed9
+  h.pool.handle_line_for_test(notify_line("fresh", true));
+  h.pool.submit(neb_share("6ed9", 1), 3);
+  h.pool.pump_for_test();
+  CHECK(h.pool.take_outbox_for_test().empty());
+  CHECK_EQ(h.results.size(), size_t(1));
+  CHECK(!h.results[0].ok);
+  CHECK(h.results[0].err.find("expired") != std::string::npos);
+}
+
+TEST(neb_pool_expired_job_not_served) {
+  NebHarness h;
+  h.feed_fixture();
+  h.unix_t += 301;  // the pool gives each job 300 s (expiry - time_start) from its arrival
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(!h.pool.job(j, v));
+  h.pool.submit(neb_share("6edb", 1), 0);
+  h.pool.pump_for_test();
+  CHECK(h.pool.take_outbox_for_test().empty());
+  CHECK_EQ(h.results.size(), size_t(1));
+  CHECK(!h.results[0].ok);
+}
+
+TEST(neb_pool_submit_format) {
+  NebHarness h;
+  h.feed_fixture();
+  h.pool.take_outbox_for_test();
+  h.pool.submit(neb_share("6edb", 1), 4);
+  h.pool.pump_for_test();
+  auto out = h.pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(1));
+  auto m = nlohmann::json::parse(out.empty() ? "{}" : out[0]);
+  CHECK_EQ(m.value("method", ""), std::string("mining.submit"));
+  CHECK_EQ(m["params"].dump(), std::string(R"(["WALLET.rig","6edb","000102030405060708090a0b",5,7])"));
+  const int id = m.value("id", 0);
+  h.pool.handle_line_for_test(nlohmann::json({{"id", id}, {"result", true}, {"error", nullptr}}).dump());
+  CHECK_EQ(h.results.size(), size_t(1));
+  CHECK(!h.results.empty() && h.results[0].ok && h.results[0].tag == 4 && h.results[0].job == "6edb");
+}
+
+TEST(neb_pool_error_codes) {
+  CHECK(neb_error_text(21).find("expired") != std::string::npos);
+  CHECK(neb_error_text(22).find("duplicate") != std::string::npos);
+  CHECK(neb_error_text(23).find("target") != std::string::npos);
+  CHECK(neb_error_text(24).find("login") != std::string::npos);
+  CHECK(neb_error_text(26).find("time") != std::string::npos);
+  CHECK(neb_error_text(27).find("extranonce2") != std::string::npos);
+  NebHarness h;
+  h.feed_fixture();
+  h.pool.take_outbox_for_test();
+  h.pool.submit(neb_share("6edb", 1), 0);
+  h.pool.pump_for_test();
+  auto out = h.pool.take_outbox_for_test();
+  const int id = nlohmann::json::parse(out.empty() ? "{}" : out[0]).value("id", 0);
+  h.pool.handle_line_for_test(nlohmann::json({{"id", id}, {"result", false}, {"error", {21, "job not found"}}}).dump());
+  CHECK_EQ(h.results.size(), size_t(1));
+  CHECK(!h.results.empty() && !h.results[0].ok && h.results[0].err.find("expired") != std::string::npos);
+}
+
+TEST(neb_pool_rate_limits_submits) {
+  NebHarness h;
+  h.feed_fixture();
+  h.pool.take_outbox_for_test();
+  for (int i = 0; i < 100; ++i) h.pool.submit(neb_share("6edb", uint8_t(200 - i)), i);  // later = lower ticket
+  h.pool.pump_for_test();
+  auto out = h.pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(40));  // the burst
+  CHECK_EQ(h.pool.dropped(), uint64_t(20));  // 60 left, at most 40 wait
+  h.mono_t = 1.0;
+  h.pool.pump_for_test();
+  CHECK_EQ(h.pool.take_outbox_for_test().size(), size_t(8));  // 8 per second
+}
+
+TEST(neb_pool_dataset_mismatch_gives_no_work) {
+  NebPool::set_expected_dataset(std::string(64, '0'));
+  NebHarness h;
+  h.feed_fixture();
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(!h.pool.job(j, v));
+  NebPool::set_expected_dataset(neb::kMainnetDatasetHash);
+  NebHarness ok;
+  ok.feed_fixture();
+  CHECK(ok.pool.job(j, v));
+  CHECK(j.model != nullptr);
+  NebPool::set_expected_dataset("");
+}
+
+// The dev fee on NEB: a second NebPool (the fee window's) first asks the user's session to authorize the fee login
+// (spec/pool.md section 4), and falls back to its own connection when that login is refused.
+TEST(neb_fee_uses_user_session) {
+  NebHarness user;
+  user.feed_fixture();
+  user.pool.take_outbox_for_test();
+  std::vector<std::pair<bool, std::string>> fee_results;
+  NebPool fee({{"neb.fee.example", 1, false}}, "FEEWALLET.xminer-fee", "x",
+              [&](bool ok, const std::string&, const std::string& j, int, double) { fee_results.push_back({ok, j}); });
+  fee.start();
+  auto out = user.pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(1));
+  auto auth = nlohmann::json::parse(out.empty() ? "{}" : out[0]);
+  CHECK_EQ(auth.value("method", ""), std::string("mining.authorize"));
+  CHECK_EQ(auth["params"][0].get<std::string>(), std::string("FEEWALLET.xminer-fee"));
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(!fee.job(j, v));  // not attached until the pool answers
+  user.pool.handle_line_for_test(nlohmann::json({{"id", auth.value("id", 0)}, {"result", true}, {"error", nullptr}}).dump());
+  CHECK(fee.attached());
+  CHECK(fee.job(j, v));
+  CHECK_EQ(j.id, std::string("6edb"));
+  fee.submit(neb_share("6edb", 1), 9);
+  user.pool.submit(neb_share("6edb", 2), 1);
+  user.pool.pump_for_test();
+  out = user.pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(2));
+  int fee_id = 0;
+  for (auto& l : out) {
+    auto m = nlohmann::json::parse(l);
+    const std::string login = m["params"][0];
+    CHECK(login == "FEEWALLET.xminer-fee" || login == "WALLET.rig");
+    if (login == "FEEWALLET.xminer-fee") fee_id = m.value("id", 0);
+  }
+  user.pool.handle_line_for_test(nlohmann::json({{"id", fee_id}, {"result", true}, {"error", nullptr}}).dump());
+  CHECK_EQ(fee_results.size(), size_t(1));
+  CHECK(user.results.empty());  // the fee share's answer went to the fee pool, not the user's
+  fee.stop();
+}
+
+TEST(neb_fee_falls_back_on_error_24) {
+  NebHarness user;
+  user.feed_fixture();
+  user.pool.take_outbox_for_test();
+  NebPool fee({{"127.0.0.1", 9, false}}, "FEEWALLET.xminer-fee", "x", [](bool, const std::string&, const std::string&, int, double) {});
+  fee.start();
+  auto out = user.pool.take_outbox_for_test();
+  const int id = nlohmann::json::parse(out.empty() ? "{}" : out[0]).value("id", 0);
+  user.pool.handle_line_for_test(
+      nlohmann::json({{"id", id}, {"result", false}, {"error", {24, "login refused"}}}).dump());
+  CHECK(!fee.attached());
+  CHECK(fee.own_connection());  // its own connection to the fee endpoint
+  fee.stop();
+}
+
+// Review fix I1: a fee window's pool can be destroyed while the user's session still waits for the answer to one of its
+// shares; the answer must still reach the fee callback (which outlives the window), never the destroyed pool.
+TEST(neb_fee_result_after_fee_pool_gone) {
+  NebHarness user;
+  user.feed_fixture();
+  user.pool.take_outbox_for_test();
+  int fee_answers = 0;
+  {
+    NebPool fee({{"neb.fee.example", 1, false}}, "FEEWALLET.xminer-fee", "x",
+                [&](bool ok, const std::string&, const std::string&, int, double) { fee_answers += ok; });
+    fee.start();
+    auto out = user.pool.take_outbox_for_test();
+    const int aid = nlohmann::json::parse(out.empty() ? "{}" : out[0]).value("id", 0);
+    user.pool.handle_line_for_test(nlohmann::json({{"id", aid}, {"result", true}, {"error", nullptr}}).dump());
+    fee.submit(neb_share("6edb", 1), 9);
+    user.pool.pump_for_test();
+    fee.stop();
+  }  // the fee window ends: its pool is gone
+  auto out = user.pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(1));
+  const int sid = nlohmann::json::parse(out.empty() ? "{}" : out[0]).value("id", 0);
+  user.pool.handle_line_for_test(nlohmann::json({{"id", sid}, {"result", true}, {"error", nullptr}}).dump());
+  CHECK_EQ(fee_answers, 1);
+  CHECK(user.results.empty());
+}
+
+// Review fix I3: job lifetimes are measured from when the job arrived, so a rig clock that runs fast or slow still mines.
+TEST(neb_pool_job_lifetime_uses_local_receipt) {
+  NebHarness h;
+  h.unix_t = 1796102100 + 3600;  // the rig's clock is an hour fast
+  h.feed_fixture();
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(h.pool.job(j, v));
+  h.unix_t += 301;  // the pool's 300 s lifetime is over
+  CHECK(!h.pool.job(j, v));
+}
+
+// Review fix M1: both slots may carry the same weights (e.g. at genesis); each slot's job is still served.
+TEST(neb_pool_same_weights_in_both_slots) {
+  NebHarness h;
+  auto lines = neb_fixture_lines();
+  for (size_t i = 0; i < 4; ++i) h.pool.handle_line_for_test(lines[i]);  // subscribe, authorize, target, model slot 0
+  auto m1 = nlohmann::json::parse(lines[3]);
+  m1["params"][0] = 1;  // the same weights for slot 1
+  h.pool.handle_line_for_test(m1.dump());
+  auto n0 = nlohmann::json::parse(notify_line("s0", true));
+  h.pool.handle_line_for_test(n0.dump());
+  neb::Job j;
+  uint64_t v = 0;
+  CHECK(h.pool.job(j, v));
+  CHECK_EQ(j.slot, 0);
+  auto n1 = n0;
+  n1["params"][0]["job_id"] = "s1";
+  n1["params"][0]["slot"] = 1;
+  h.pool.handle_line_for_test(n1.dump());
+  CHECK(h.pool.job(j, v));
+  CHECK_EQ(j.slot, 1);
+}

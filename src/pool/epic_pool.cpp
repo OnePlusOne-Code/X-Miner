@@ -96,6 +96,7 @@ std::string EpicPool::endpoint() const {
 bool EpicPool::job(kawpow::Job& out, uint64_t& version) const {
   std::lock_guard<std::mutex> lk(mu_);
   if (!have_job_ || !authorized_) return false;
+  if (algo_gate_ && !job_algo_.empty() && job_algo_ != "progpow") return false;  // a RandomX/Cuckoo block: idle
   out = job_;
   version = version_.load();
   return true;
@@ -140,8 +141,13 @@ void EpicPool::handle(const std::string& line) {
   const json& r = m.contains("result") ? m["result"] : json();
   if (method == "job" || (method == "getjobtemplate" && err.empty())) {
     kawpow::Job j;
-    if (!parse_job(method == "job" ? m.value("params", json()) : r, j)) return;
+    const json& p = method == "job" ? m.value("params", json()) : r;
+    if (!parse_job(p, j)) return;
+    const std::string algo = p.contains("algorithm") && p["algorithm"].is_string() ? p["algorithm"].get<std::string>() : "";
     std::lock_guard<std::mutex> lk(mu_);
+    if (algo_gate_ && algo != job_algo_)
+      info("POOL", algo == "progpow" || algo.empty() ? "ProgPoW block: mining" : "a " + algo + " block: idle until a ProgPoW block");
+    job_algo_ = algo;
     if (j.height != live_height_) live_jobs_.clear();  // shares for an older height are "too late"
     live_height_ = j.height;
     if (std::find(live_jobs_.begin(), live_jobs_.end(), j.id) == live_jobs_.end()) live_jobs_.push_back(j.id);
@@ -160,6 +166,14 @@ void EpicPool::handle(const std::string& line) {
   if (method == "login") {
     if (!err.empty() || r != "ok") {
       error("POOL", "login failed: " + (err.empty() ? line : err));
+      // Pools disagree on the worker separator: the node and pool-pay take address+worker ("." is a deposit note),
+      // Rabid Mining's Epic stratum refuses "+" and wants address.worker. Retry once with the other separator.
+      const size_t plus = login_.rfind('+');
+      if (!worker_dot_ && plus != std::string::npos) {
+        login_[plus] = '.';
+        worker_dot_ = true;
+        info("POOL", "retrying the login as address.worker");
+      }
       reconnect_ = true;
       return;
     }
@@ -179,6 +193,12 @@ void EpicPool::handle(const std::string& line) {
   Pending pd;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    // Some pools (Rabid Mining) take shares only for the block's own algorithm, which the Epic policy picks per height
+    // (about 48% ProgPoW). From the first such refusal on, the GPUs idle through RandomX and Cuckoo blocks.
+    if (!ok && !algo_gate_ && err.find("Wrong algorithm") != std::string::npos) {
+      algo_gate_ = true;
+      info("POOL", "the pool takes ProgPoW shares only on ProgPoW blocks; idling through the others");
+    }
     auto it = pending_.find(id);
     if (it == pending_.end()) return;
     pd = it->second;

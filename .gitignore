@@ -4,3 +4,4 @@ dist/
 *.log
 .superpowers/
 __pycache__/
+tests/vectors/neb-datasets.bin
