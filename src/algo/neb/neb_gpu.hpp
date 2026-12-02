@@ -18,12 +18,17 @@ namespace xm::neb {
 constexpr uint32_t kMaxEscapes = 64;  // conv values outside -127..127 a compact row may hold (else wide rows)
 
 struct TableLayout {
+  bool v3 = false;       // channel-compacted variable rows + offset table (xm_neb_mine9), the default
   bool compact = false;  // int8 conv + escape list + nibble factors (xm_neb_mine8), else int16/int32 (xm_neb_mine)
+  uint32_t rowoff_at = 0;  // v3: byte offset of the u32 row-offset table in the buffer
   uint32_t esc_at = 0, escmask_at = 0;
   uint32_t row = 0;
   uint32_t conv_at[4]{}, conv_nw[4]{}, conv_wide[4]{};
   uint32_t d5_at = 0, x5_at = 0, d6_at = 0, x6_at = 0, mask_at = 0;
 };
+
+// Whether v3 rows can address a table of n samples and `bytes` bytes (16-bit sample indices, 27-bit block offsets).
+bool v3_fits(uint32_t n, size_t bytes);
 
 // Builds the rows of every sample of ds for model m (all CPU threads). Returns the layout and the bytes.
 TableLayout build_table(const Model& m, const DatasetView& ds, std::vector<uint8_t>& rows);

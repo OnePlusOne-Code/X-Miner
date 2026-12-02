@@ -1,7 +1,7 @@
 // --benchmark for nebhash: the dataset next to the executable (or --neb-dataset), one model per slot, a fixed header
 // and a target of about one share per 2^24 attempts; every GPU share is re-checked with the CPU reference.
-// XM_NEB_MODEL=<file> (developer): a 13,000-byte packed model to use instead of the initial state, e.g. a live
-// pool's model, whose sparsity (and so speed) differs from an untrained one.
+// XM_NEB_MODEL / XM_NEB_MODEL1 (developer): packed models instead of the initial state, e.g. a live pool's, whose
+// sparsity (and so speed) differs from an untrained one.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,17 +26,24 @@ int benchmark(const xm::Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
     error("NEB", err);
     return 2;
   }
-  Model model;
+  Model models[2];
   uint8_t seed[32] = {0x5e, 0xb0};
-  init_model(seed, model);
-  if (const char* mf = std::getenv("XM_NEB_MODEL")) {
+  init_model(seed, models[0]);
+  // XM_NEB_MODEL (both slots) and XM_NEB_MODEL1 (slot 1 only): 13,000-byte packed models, e.g. a pool's live ones
+  for (int s = 0; s < 2; ++s) {
+    const char* mf = std::getenv(s ? "XM_NEB_MODEL1" : "XM_NEB_MODEL");
+    if (!mf) {
+      if (s) models[1] = models[0];
+      continue;
+    }
     std::ifstream f(mf, std::ios::binary);
     std::vector<uint8_t> p((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (!unpack_model(p.data(), p.size(), model)) {
-      error("NEB", std::string("XM_NEB_MODEL: not a 13,000-byte packed model: ") + mf);
+    if (!unpack_model(p.data(), p.size(), models[s])) {
+      error("NEB", std::string("not a 13,000-byte packed model: ") + mf);
       return 2;
     }
-    info("NEB", std::string("model from ") + mf);
+    if (!s) models[1] = models[0];
+    info("NEB", std::string("model from ") + mf + (s ? " (slot 1)" : ""));
   }
   Job job;
   job.id = "bench";
@@ -63,7 +70,7 @@ int benchmark(const xm::Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       DatasetView ds;
       data.view(slot, ds);
       auto tb = std::chrono::steady_clock::now();
-      if (!eng.set_model(model, ds, err) || !eng.set_job(job, err)) {
+      if (!eng.set_model(models[slot], ds, err) || !eng.set_job(job, err)) {
         error("GPU", err);
         ++failures;
         break;
@@ -71,7 +78,7 @@ int benchmark(const xm::Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       const double build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
       char head[200];
       std::snprintf(head, sizeof head, "GPU %zu %s: nebhash slot %d (%s, %u samples), %s table %u B/row, %.0f ms, %d s", d,
-                    devs[d].name.c_str(), slot, slot ? "TESS" : "Kepler", ds.n, eng.layout().compact ? "compact" : "wide",
+                    devs[d].name.c_str(), slot, slot ? "TESS" : "Kepler", ds.n, eng.layout().v3 ? "v3" : eng.layout().compact ? "compact" : "wide",
                     eng.layout().row, build_ms, cfg.benchmark_seconds);
       info("BENCH", head);
       auto t0 = std::chrono::steady_clock::now(), last = t0;

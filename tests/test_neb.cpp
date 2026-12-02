@@ -381,3 +381,11 @@ TEST(neb_table_cache_builds_once) {
   CHECK(t3 && t3 != t1);
   CHECK_EQ(table_builds() - before, uint64_t(2));
 }
+
+// 0.5.0c review fix: the v3 rows hold 16-bit sample indices and 27-bit block offsets; larger tables use another layout.
+TEST(neb_v3_size_limits) {
+  CHECK(v3_fits(13404, 10u << 20));
+  CHECK(v3_fits(65536, (1u << 27) - 1));
+  CHECK(!v3_fits(65537, 1u << 20));
+  CHECK(!v3_fits(1000, size_t(1) << 27));
+}

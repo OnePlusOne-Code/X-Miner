@@ -1033,3 +1033,26 @@ decoding), and precomputing the layer-5 rows that have a single contributing sam
 On the RX 9070 XT the 64 MB Infinity Cache holds most of a table; the 3.6 KB layout ran 13.3 MH/s there against 16.7
 for the compact one on the same (old, easy-target) benchmark.
 
+### 0.5.0c (2026-12-01): channel-compacted rows
+
+Measured on live models (2Miners, both slots): 70% (Kepler) / 82% (TESS) of the 40-entry conv blocks of layers 2 and 4
+are all zero for a sample (its output channel's error is zero), and 62% / 81% of samples have no layer-5 error at all.
+So the rows (`kernels/neb/neb_v3.h`, `xm_neb_mine9`) are variable-length behind an offset table: a header with the
+masks, the layer-5/6 errors and layer-6 inputs as nibbles, layers 1 and 3 dense, the layer-5 inputs only when the
+sample has layer-5 errors, then only the alive conv blocks. A channel's contributor list is warp-uniform, so the
+sparse sums do not diverge (the per-entry sparse bitmap of 0.5.0b did).
+
+| Step (RTX 3060 @ 99 W, Kepler / TESS MH/s) | | |
+|---|---|---|
+| 0.5.0b compact rows | 7.8 | 7.7 |
+| channel-compacted rows, absent layer-5 inputs read from a zero block | 10.6 | 7.1 |
+| layer-5 inputs stored as x + 8 (two masks instead of a sign extension), rows with sum of |d| <= 32 skip the clip | 12.0 | 7.7 |
+| layer 5 compiled per number of contributing-sample words (1-4) | 12.6 | 7.1 |
+| conv values outside int8 in a second byte plane (value = low + 256 high) instead of an escape list | 12.3 | 14.0 |
+| each thread hashes one nonce, each warp runs 32 attempts, each thread hashes its digest | 13.0 | 15.7 |
+
+TESS was bound by the escape lookups: about 2.5 conv values per TESS row exceed int8 (Kepler: almost none), and a probe
+without the lookups ran 14.6 MH/s. RX 9070 XT with the same kernel: 50.3 / 53.2 MH/s at stock, 46.9 / 49.7 at 70%.
+Contributor packing with a branchy dot-product chain ran slower (10.6 / 6.5) and was replaced by the per-count copies.
+Ideas not yet tried: layer 5 on the int8 tensor cores (mma m16n8k16), scalar loop control on RDNA (readfirstlane).
+

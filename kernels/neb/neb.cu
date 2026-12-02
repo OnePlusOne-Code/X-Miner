@@ -241,3 +241,4 @@ extern "C" __global__ void __launch_bounds__(32 * WARPS) xm_neb_mine(NebArgs a, 
 }
 
 #include "neb/neb_compact.h"
+#include "neb/neb_v3.h"

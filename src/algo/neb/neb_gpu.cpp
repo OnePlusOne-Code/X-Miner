@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <bitset>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #include "gpu/kernels.hpp"
@@ -51,6 +53,8 @@ double work_of(const H32& target) {
 
 }  // namespace
 
+bool v3_fits(uint32_t n, size_t bytes) { return n <= 65536u && bytes < (size_t(1) << 27); }
+
 TableLayout build_table(const Model& m, const DatasetView& ds, std::vector<uint8_t>& rows) {
   const auto& A = kep1_layers();
   const uint32_t n = ds.n;
@@ -90,7 +94,102 @@ TableLayout build_table(const Model& m, const DatasetView& ds, std::vector<uint8
     most = std::max(most, e);
   }
   const char* force_wide = std::getenv("XM_NEB_WIDE");  // developer: the int16 layout
-  if (most <= kMaxEscapes && !(force_wide && force_wide[0] == '1')) {
+  const char* lay_env = std::getenv("XM_NEB_LAYOUT");    // developer: "compact" or "wide" instead of the v3 rows
+  const std::string lay = lay_env ? lay_env : "";
+  if (lay.empty() && !(force_wide && force_wide[0] == '1') && v3_fits(n, 0)) {
+    // v3 (kernels/neb/neb_v3.h): channel-compacted variable-length rows behind a row-offset table
+    L.v3 = true;
+    rows.assign(512, 0);  // the zero block
+    std::vector<uint32_t> off(n);
+    auto put16 = [](std::vector<uint8_t>& r, size_t at, uint32_t v) { r[at] = uint8_t(v); r[at + 1] = uint8_t(v >> 8); };
+    auto put32 = [](std::vector<uint8_t>& r, size_t at, uint32_t v) {
+      for (int i = 0; i < 4; ++i) r[at + i] = uint8_t(v >> (8 * i));
+    };
+    auto nib = [](uint8_t* p, int e, int v) { p[e / 2] |= uint8_t((v & 15) << (4 * (e & 1))); };
+    for (uint32_t s = 0; s < n; ++s) {
+      const int32_t* g = conv.data() + size_t(s) * conv_w;
+      const int8_t* fc = fac.data() + size_t(s) * kFactors;
+      uint32_t l5 = 0, chm = 0, escblk = 0, flags = 0;
+      for (int o = 0; o < 32; ++o)
+        if (fc[o]) l5 |= 1u << o;
+      for (int ch = 0; ch < 32; ++ch) {
+        const int base = A[ch < 16 ? 1 : 3].w_off + (ch & 15) * 40;
+        for (int k = 0; k < 40; ++k)
+          if (g[base + k]) {
+            chm |= 1u << ch;
+            break;
+          }
+      }
+      std::vector<uint32_t> esc;  // (conv index | value << 16)
+      auto byte_of = [&](int gi, bool& escaped) -> uint8_t {
+        const int32_t v = g[gi];
+        if (v <= -128 || v > 127) {
+          escaped = true;
+          esc.push_back(uint32_t(gi) | uint32_t(uint16_t(int16_t(v))) << 16);
+          return 0x80;
+        }
+        return uint8_t(int8_t(v));
+      };
+      for (int ch = 0; ch < 32; ++ch) {  // blocks with a value outside int8 get a high plane (80 bytes)
+        if (!(chm >> ch & 1)) continue;
+        const int base = A[ch < 16 ? 1 : 3].w_off + (ch & 15) * 40;
+        for (int k = 0; k < 40; ++k)
+          if (g[base + k] < -128 || g[base + k] > 127) {
+            escblk |= 1u << ch;
+            break;
+          }
+      }
+      const uint32_t blk_at = l5 ? 136u + 384u : 136u;
+      std::vector<uint8_t> r(
+          blk_at + 40u * uint32_t(std::bitset<32>(chm).count() + std::bitset<32>(escblk).count()), 0);
+      for (int o = 0; o < 32; ++o) nib(r.data() + 20, o, fc[o]);
+      for (int o = 0; o < 2; ++o) nib(r.data() + 36, o, fc[800 + o]);
+      for (int q = 0; q < 32; ++q) nib(r.data() + 40, q, fc[802 + q]);
+      bool e13 = false;
+      for (int f = 0; f < 40; ++f) r[56 + f] = byte_of(A[0].w_off + f, e13);
+      for (int f = 0; f < 40; ++f) r[96 + f] = byte_of(A[2].w_off + f, e13);
+      if (e13) flags |= 1;
+      if (l5)  // layer-5 inputs biased: x + 8 in 0..15 (the kernel subtracts 8 x the error sum)
+        for (int q = 0; q < 768; ++q) nib(r.data() + 136, q, fc[32 + q] + 8);
+      uint32_t at = blk_at;
+      for (int ch = 0; ch < 32; ++ch) {
+        if (!(chm >> ch & 1)) continue;
+        const int base = A[ch < 16 ? 1 : 3].w_off + (ch & 15) * 40;
+        const bool hi = escblk >> ch & 1;
+        for (int k = 0; k < 40; ++k) {
+          const int32_t v = g[base + k];
+          const int8_t lo = int8_t(uint8_t(v & 0xFF));  // v = lo + 256 hi, exact
+          r[at + k] = uint8_t(lo);
+          if (hi) r[at + 40 + k] = uint8_t(int8_t((v - lo) / 256));
+        }
+        at += hi ? 80 : 40;
+      }
+      const uint32_t esc_at = (uint32_t(r.size()) + 3) & ~3u;
+      r.resize(esc_at + 4 + 4 * esc.size(), 0);
+      put16(r, esc_at, uint32_t(esc.size()));
+      for (size_t i = 0; i < esc.size(); ++i) put32(r, esc_at + 4 + 4 * i, esc[i]);
+      put32(r, 0, l5);
+      put32(r, 4, chm);
+      put32(r, 8, escblk);
+      put32(r, 12, flags);
+      put16(r, 16, blk_at);
+      put16(r, 18, esc_at);
+      r.resize((r.size() + 15) & ~size_t(15), 0);
+      off[s] = uint32_t(rows.size());
+      rows.insert(rows.end(), r.begin(), r.end());
+    }
+    if (!v3_fits(n, rows.size())) {  // too big for the kernel's 27-bit block offsets: another layout below
+      rows.clear();
+      L = TableLayout{};
+    } else {
+    L.rowoff_at = uint32_t(rows.size());
+    rows.resize(rows.size() + 4 * size_t(n));
+    std::memcpy(rows.data() + L.rowoff_at, off.data(), 4 * size_t(n));
+    L.row = uint32_t(L.rowoff_at / n);  // average bytes per row (benchmark output)
+    return L;
+    }
+  }
+  if (most <= kMaxEscapes && !(force_wide && force_wide[0] == '1') && lay != "wide") {
     const uint32_t cap = uint32_t(std::max<size_t>(most, 1) + 3) & ~3u;  // escape entries per row
     L.compact = true;
     for (int i = 0; i < 4; ++i) {
@@ -338,10 +437,14 @@ bool Engine::scan(const std::array<uint8_t, 80>& header, uint32_t start, uint32_
   a.esc_at = layout_.esc_at;
   a.escmask_at = layout_.escmask_at;
   uint32_t maxh = kMaxHits;
-  void* args[] = {&a, &d_rows_, &start, &d_hits_, &maxh, &count};
+  gpu::DevPtr d_off = d_rows_ + layout_.rowoff_at;
+  void* args_v3[] = {&a, &d_rows_, &d_off, &start, &d_hits_, &maxh, &count};
+  void* args_v2[] = {&a, &d_rows_, &start, &d_hits_, &maxh, &count};
+  void** args = layout_.v3 ? args_v3 : args_v2;
   std::vector<uint32_t> found(1 + kMaxHits);
   if (!dev_.memset(d_hits_, 0, 4) ||
-      !dev_.launch(layout_.compact ? "xm_neb_mine8" : "xm_neb_mine", (count + kWarps - 1) / kWarps, 1, 1, 32 * kWarps, 1, 1, 0, args) || !dev_.wait() ||
+      !dev_.launch(layout_.v3 ? "xm_neb_mine9" : layout_.compact ? "xm_neb_mine8" : "xm_neb_mine",
+                   layout_.v3 ? (count + 32 * kWarps - 1) / (32 * kWarps) : (count + kWarps - 1) / kWarps, 1, 1, 32 * kWarps, 1, 1, 0, args) || !dev_.wait() ||
       !dev_.download(found.data(), d_hits_, found.size() * 4)) {
     err = dev_.last_error();
     return false;

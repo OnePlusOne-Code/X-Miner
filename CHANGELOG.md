@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0c (2026-12-01)
+
+- NEB (nebhash) much faster on both vendors; every share still matches the CPU reference bit for bit:
+  - RTX 3060 at 99 W: 7.8 / 7.7 -> 13.0 / 15.7 MH/s (Kepler / TESS slot), about 8x the official CUDA table kernel.
+  - RX 9070 XT: 40.0 / 36.4 -> 50.3 / 53.2 MH/s at stock (about 320 W); 46.9 / 49.7 at 70% power (237 W).
+- How: the per-sample table stores only the conv channels that are alive for the sample (70-82% are all zero) and
+  skips the layer-5 inputs of samples without layer-5 errors (62-81%), so an attempt reads about a third of the bytes;
+  conv values outside int8 sit in a second byte plane instead of a lookup list; layer-5 inputs are stored biased (no
+  sign extension), rows that cannot reach the clip skip it, and only the samples with layer-5 errors enter the dot
+  products; each thread hashes one nonce and each warp evaluates 32 attempts.
+- `--benchmark -a nebhash` takes a separate model per slot (`XM_NEB_MODEL1`, developer).
+
 ## 0.5.0b (2026-12-01)
 
 - New coin: **NEB (Neural Engine Byte)**, `--algorithm nebhash` (aliases `neb`, `nebhashv2`, `kep1`), on NVIDIA

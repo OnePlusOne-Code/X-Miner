@@ -207,7 +207,7 @@ RX 9070 XT at a -30% power limit (~237 W), RTX 3060 at its stock 170 W, X-Miner'
 | NexaPow (Nexa) | 64.7 MH/s @ 340 W | 33.3 MH/s @ 168 W | lolMiner: ~95 / ~50; a 1.6 / 5.9 GB table is built on the GPU at start |
 | BeamHash III (Beam) | 38.1 Sol/s @ 274 W | 20.7 Sol/s @ 99 W | 0.4.0; needs ~6 GB of GPU memory |
 | Cuckaroo29 (Tari) | 10.75 g/s @ ~300 W | 4.41 g/s @ 99 W | 0.4.0; lolMiner: ~14 / ~4-5 |
-| nebhash (NEB), Kepler / TESS slot | 40.0 / 36.4 MH/s @ 338 W (36.4 / 33.2 @ 237 W) | 7.8 / 7.7 MH/s @ 99 W | 0.5.0b; the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
+| nebhash (NEB), Kepler / TESS slot | 50.3 / 53.2 MH/s @ ~320 W (46.9 / 49.7 @ 237 W) | 13.0 / 15.7 MH/s @ 99 W | 0.5.0c (0.5.0b: 40.0 / 36.4, 7.8 / 7.7); the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
 | BLAKE2b | 4.63 GH/s | 1.97 GH/s | |
 
 On other GPUs at stock clocks and power (HiveOS rigs; NVIDIA driver 550 / CUDA 12.4, so Parano1d uses its
