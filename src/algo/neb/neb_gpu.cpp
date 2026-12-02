@@ -5,6 +5,8 @@
 #include <atomic>
 #include <bitset>
 #include <condition_variable>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -12,6 +14,7 @@
 #include <string>
 #include <thread>
 
+#include "algo/neb/subset.hpp"
 #include "gpu/kernels.hpp"
 
 namespace xm::neb {
@@ -323,13 +326,13 @@ std::shared_ptr<const BuiltTable> shared_table(const Model& m, const DatasetView
     g_tables_cv.wait(lk);  // another GPU is building this table: wait for it instead of building it again
   }
   g_tables.push_back({weights_hash, slot, ds.rec, nullptr, false});
-  while (g_tables.size() > 4 && (g_tables.front().table || g_tables.front().failed)) g_tables.pop_front();
+  // 3 tables: the current TESS and Kepler models plus one recent TESS model (they recur a few blocks apart); a subset
+  // table holds its active samples' gradients for the GPU pair builds (~150 MB), so the cache stays small
+  while (g_tables.size() > 3 && (g_tables.front().table || g_tables.front().failed)) g_tables.pop_front();
   lk.unlock();
   std::shared_ptr<BuiltTable> t;
   try {
-    t = std::make_shared<BuiltTable>();
-    t->layout = build_table(m, ds, t->rows);
-    if (!t->layout.row) t.reset();
+    t = build_any_table(m, ds, 0);
   } catch (const std::exception&) {  // bad_alloc: the caller reports "not enough memory"
     t.reset();
   }
@@ -351,12 +354,17 @@ Engine::Engine(gpu::Device& dev, uint64_t seed) : dev_(dev), seed_(seed) {}
 Engine::~Engine() {
   dev_.free(d_rows_);
   dev_.free(d_hits_);
+  dev_.free(d_rank_);
+  dev_.free(d_tab_);
+  dev_.free(d_l6_);
+  dev_.free(d_kf_);
+  dev_.free(d_lane_);
 }
 
 bool Engine::init(std::string& err) {
   dev_.make_current();
   if (!gpu::load_kernels(dev_, "neb", err)) return false;
-  d_hits_ = dev_.alloc((1 + kMaxHits) * 4);
+  d_hits_ = dev_.alloc((1 + kMaxHits + 1) * 4);  // count, nonces, evaluated attempts (subset mode)
   if (!d_hits_) {
     err = dev_.last_error();
     return false;
@@ -364,21 +372,107 @@ bool Engine::init(std::string& err) {
   return true;
 }
 
-bool Engine::set_model(const Model& m, const DatasetView& ds, std::string& err) {
+std::shared_ptr<BuiltTable> build_any_table(const Model& m, const DatasetView& ds, int policy) {
+  if (const char* sm = std::getenv("XM_NEB_SUBSET")) policy = sm[0] == '1' ? 1 : sm[0] == '0' ? -1 : policy;
   auto t = std::make_shared<BuiltTable>();
+  // the pairs are built on each GPU (set_table): the CPU would take 1-2 s per model
+  if (policy >= 0 && build_subset_table(m, ds, t->sub, policy > 0 ? 0.0 : kSubsetMinEval, false)) {
+    t->subset = true;
+    return t;
+  }
+  t->sub = SubsetTable{};
   t->layout = build_table(m, ds, t->rows);
-  if (!t->layout.row) {
-    err = "not enough memory to build the NEB table";
-    return false;
+  if (!t->layout.row) t.reset();
+  return t;
+}
+
+bool Engine::set_model(const Model& m, const DatasetView& ds, std::string& err) {
+  std::shared_ptr<BuiltTable> t;
+  try {
+    t = build_any_table(m, ds, subset_policy_);
+  } catch (const std::exception&) {
+    t.reset();
   }
   return set_table(t, m, ds, err);
 }
 
 bool Engine::set_table(const std::shared_ptr<const BuiltTable>& t, const Model& m, const DatasetView& ds, std::string& err) {
+  have_model_ = false;  // until the new table is fully on the GPU (a failed upload may have freed the old one)
   if (!t) {
     err = "not enough memory to build the NEB table";
     return false;
   }
+  if (t->subset) {
+    const SubsetTable& st = t->sub;
+    auto up = [&](gpu::DevPtr& p, const void* src, size_t bytes) {
+      dev_.free(p);
+      p = dev_.alloc(bytes);
+      return p && dev_.upload(p, src, bytes);
+    };
+    if (!up(d_rank_, st.rank.data(), st.rank.size() * 4) || !up(d_l6_, st.l6.data(), st.l6.size())) {
+      err = "not enough GPU memory for the NEB subset table: " + dev_.last_error();
+      return false;
+    }
+    const size_t tab_bytes = st.entries() * sizeof(Lanes);
+    dev_.free(d_tab_);
+    d_tab_ = dev_.alloc(tab_bytes);
+    if (!d_tab_ || !dev_.upload(d_tab_, st.t.data(), st.t.size() * sizeof(Lanes))) {
+      err = "not enough GPU memory for the NEB subset table: " + dev_.last_error();
+      return false;
+    }
+    if (st.gpu_pairs && st.actives > 1) {
+      // the pairs on this GPU (kernels/neb/neb_pairs.h): the CPU would take 1-2 s, longer than many TESS blocks
+      if (!d_kf_) {
+        const auto& kf = subset_entry_constants();
+        const auto& ln = subset_entry_lanes();
+        d_kf_ = dev_.alloc(kf.size() * 4);
+        d_lane_ = dev_.alloc(ln.size());
+        if (!d_kf_ || !d_lane_ || !dev_.upload(d_kf_, kf.data(), kf.size() * 4) ||
+            !dev_.upload(d_lane_, ln.data(), ln.size())) {
+          err = "not enough GPU memory for the NEB subset table: " + dev_.last_error();
+          return false;
+        }
+      }
+      const auto tq = std::chrono::steady_clock::now();
+      const bool prof = std::getenv("XM_NEB_PROFILE") != nullptr;
+      gpu::DevPtr d_dense = 0, d_off = 0, d_idx = 0;
+      auto release = [&] {
+        dev_.free(d_dense);
+        dev_.free(d_off);
+        dev_.free(d_idx);
+      };
+      const bool d16 = !st.dense16.empty();
+      if (!(d16 ? up(d_dense, st.dense16.data(), st.dense16.size() * 2) : up(d_dense, st.dense.data(), st.dense.size() * 4)) || !up(d_off, st.nz_off.data(), st.nz_off.size() * 4) ||
+          !up(d_idx, st.nz_idx.data(), std::max<size_t>(2, st.nz_idx.size() * 2))) {
+        err = "not enough GPU memory for the NEB subset table: " + dev_.last_error();
+        release();
+        return false;
+      }
+      if (prof && dev_.wait())
+        std::fprintf(stderr, "subset: upload %.0f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq).count());
+      uint32_t na = uint32_t(st.actives);
+      void* args[] = {&d_dense, &d_off, &d_idx, &d_kf_, &d_lane_, &d_tab_, &na};
+      const bool ok = dev_.launch(d16 ? "xm_neb_pairs16" : "xm_neb_pairs", na, 1, 1, 256, 1, 1, 0, args) && dev_.wait();
+      if (prof)
+        std::fprintf(stderr, "subset: gpu pairs done %.0f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq).count());
+      release();
+      if (!ok) {
+        err = "NEB subset pairs: " + dev_.last_error();
+        return false;
+      }
+    }
+    actives_ = uint32_t(st.actives);
+    subset_ = true;
+    layout_ = TableLayout{};
+    layout_.row = 1;
+    model_ = m;
+    ds_ = ds;
+    have_model_ = true;
+    return true;
+  }
+  subset_ = false;
   const std::vector<uint8_t>& rows = t->rows;
   layout_ = t->layout;
   if (rows.size() != rows_bytes_) {
@@ -410,7 +504,8 @@ bool Engine::set_job(const Job& job, std::string&) {
 }
 
 bool Engine::scan(const std::array<uint8_t, 80>& header, uint32_t start, uint32_t count, const H32& bound,
-                  std::vector<uint32_t>& nonces, std::string& err) {
+                  std::vector<uint32_t>& nonces, std::string& err, uint32_t* evaluated) {
+  if (evaluated) *evaluated = count;
   if (!have_model_) {
     err = "no model";
     return false;
@@ -437,6 +532,28 @@ bool Engine::scan(const std::array<uint8_t, 80>& header, uint32_t start, uint32_
   a.esc_at = layout_.esc_at;
   a.escmask_at = layout_.escmask_at;
   uint32_t maxh = kMaxHits;
+  if (subset_) {
+    // xm_neb_sub2 (compacted, 8 nonces per thread) unless XM_NEB_SUBK=1 asks for the one-nonce-per-thread kernel
+    static const bool old_sub = [] {
+      const char* e = std::getenv("XM_NEB_SUBK");
+      return e && e[0] == '1';
+    }();
+    gpu::DevPtr d_evals = d_hits_ + 4 * (1 + kMaxHits);
+    void* sargs[] = {&a, &d_rank_, &d_tab_, &d_l6_, &actives_, &start, &d_hits_, &maxh, &count, &d_evals};
+    std::vector<uint32_t> found(1 + kMaxHits);
+    uint32_t ev = 0;
+    if (!dev_.memset(d_hits_, 0, 4) || !dev_.memset(d_evals, 0, 4) ||
+        !(old_sub ? dev_.launch("xm_neb_sub", (count + 255) / 256, 1, 1, 256, 1, 1, 0, sargs)
+                  : dev_.launch("xm_neb_sub2", (count + 2047) / 2048, 1, 1, 256, 1, 1, 0, sargs)) || !dev_.wait() ||
+        !dev_.download(found.data(), d_hits_, found.size() * 4) || !dev_.download(&ev, d_evals, 4)) {
+      err = dev_.last_error();
+      return false;
+    }
+    if (evaluated) *evaluated = ev;
+    const uint32_t nh = std::min(found[0], kMaxHits);
+    nonces.assign(found.begin() + 1, found.begin() + 1 + nh);
+    return true;
+  }
   gpu::DevPtr d_off = d_rows_ + layout_.rowoff_at;
   void* args_v3[] = {&a, &d_rows_, &d_off, &start, &d_hits_, &maxh, &count};
   void* args_v2[] = {&a, &d_rows_, &start, &d_hits_, &maxh, &count};
@@ -455,6 +572,9 @@ bool Engine::scan(const std::array<uint8_t, 80>& header, uint32_t start, uint32_
 }
 
 double Engine::iterate(uint32_t batch, std::vector<Share>& shares, std::string& err) {
+  // The subset kernel skips ~2/3 of the nonces and a launch of 2^20 lasts under 1 ms, so launch overhead dominated
+  // (9070 XT TESS: 2^20 524 MH/s, 2^22 847, 2^24 955): scan 16x the batch there, at most 2^24.
+  if (subset_) batch = uint32_t(std::min<uint64_t>(uint64_t(batch) << 4, 1ull << 24));
   if (!have_job_ || !have_model_) {
     err = "no job";
     return 0;
@@ -474,7 +594,8 @@ double Engine::iterate(uint32_t batch, std::vector<Share>& shares, std::string& 
     have_header_ = true;
   }
   std::vector<uint32_t> hits;
-  if (!scan(header_, uint32_t(next_nonce_), batch, job_.pool_target, hits, err)) return 0;
+  uint32_t evaluated = batch;
+  if (!scan(header_, uint32_t(next_nonce_), batch, job_.pool_target, hits, err, &evaluated)) return 0;
   next_nonce_ += batch;
   for (uint32_t nonce : hits) {
     auto h = header_;
@@ -495,7 +616,7 @@ double Engine::iterate(uint32_t batch, std::vector<Share>& shares, std::string& 
     s.work = share_work_;
     shares.push_back(s);
   }
-  return batch;
+  return evaluated;  // the attempts actually evaluated (subset mode skips the others)
 }
 
 }  // namespace xm::neb

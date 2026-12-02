@@ -57,6 +57,10 @@ std::atomic<NebPool*> g_primary{nullptr};  // the user's pool: the first one con
 
 }  // namespace
 
+static NebPool::ModelHook g_model_hook;  // set once before any pool starts
+
+void NebPool::set_model_hook(ModelHook hook) { g_model_hook = std::move(hook); }
+
 void NebPool::set_expected_dataset(const std::string& hash_hex) {
   std::lock_guard<std::mutex> lk(g_expected_mu);
   g_expected_dataset = hash_hex;
@@ -308,16 +312,22 @@ void NebPool::handle(const std::string& line) {
       warn("POOL", "the pool sent a model whose weights do not match its hash; ignored");
       return;
     }
-    std::lock_guard<std::mutex> lk(mu_);
     const std::pair<neb::H32, int> mk{key, int(params[0].get<unsigned>())};
-    if (!models_.count(mk)) {
-      model_order_.push_back(mk);
-      while (model_order_.size() > 6) {
-        models_.erase(model_order_.front());
-        model_order_.pop_front();
+    auto shared = std::make_shared<const neb::Model>(model);
+    bool fresh = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      fresh = !models_.count(mk);
+      if (fresh) {
+        model_order_.push_back(mk);
+        while (model_order_.size() > 6) {
+          models_.erase(model_order_.front());
+          model_order_.pop_front();
+        }
       }
+      models_[mk] = {mk.second, shared};
     }
-    models_[mk] = {mk.second, std::make_shared<const neb::Model>(model)};
+    if (fresh && g_model_hook) g_model_hook(key, mk.second, shared);
     return;
   }
   if (method == "mining.notify") {

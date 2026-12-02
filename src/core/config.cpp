@@ -40,6 +40,7 @@ std::string join_login(const std::string& wallet, const std::string& worker) {
 }
 
 std::string Config::login() const { return join_login(wallet, worker); }
+std::string Config::login2() const { return join_login(wallet2, worker2.empty() ? worker : worker2); }
 
 std::optional<std::string> parse_pool_list(const std::string& text, std::vector<PoolEndpoint>& out) {
   for (const auto& item : split(text, "!,")) {
@@ -167,6 +168,18 @@ std::optional<std::string> parse_args(int argc, char** argv, Config& c) {
     } else if (a == "--worker") {
       if (!(v = value())) return a + " needs a value";
       c.worker = *v;
+    } else if (a == "--pool2") {
+      if (!(v = value())) return a + " needs a value";
+      if (auto err = parse_pool_list(*v, c.pools2)) return err;
+    } else if (a == "--wallet2") {
+      if (!(v = value())) return a + " needs a value";
+      c.wallet2 = *v;
+    } else if (a == "--password2") {
+      if (!(v = value())) return a + " needs a value";
+      c.password2 = *v;
+    } else if (a == "--worker2") {
+      if (!(v = value())) return a + " needs a value";
+      c.worker2 = *v;
     } else if (a == "--gpu-id" || a == "-d" || a == "--devices") {
       if (!(v = value())) return a + " needs a value";
       for (const auto& s : split(*v, ",")) {
@@ -241,6 +254,9 @@ std::string usage() {
        "  --wallet, -w <address>     payout address or pool login\n"
        "  --worker <name>            worker name (sent as wallet.worker)\n"
        "  --password, -p <text>      pool password (default x)\n"
+       "  --pool2, --wallet2, --worker2, --password2\n"
+       "                             the second pool of a swap mode: -a nebhash+pearlhash mines NEB on TESS\n"
+       "                             blocks (--pool) and Pearl on Kepler blocks (--pool2)\n"
        "  --gpu-id, -d <list>        GPUs to use, e.g. 0,2 (default: all supported; see --list-devices)\n"
        "  --gpu-intensity <list>     work per launch (0 = auto). pearlhash: N x 1024 columns per pass (8-64,\n"
        "                             auto 64); 2^N nonces per launch for noid (18-26, auto 22), quantus (16-28,\n"

@@ -55,6 +55,7 @@ add_library(xm_core STATIC
   src/algo/neb/neb.cpp
   src/algo/neb/dataset.cpp
   src/algo/neb/work.cpp
+  src/algo/neb/subset.cpp
   src/algo/neb/neb_gpu.cpp
   src/algo/neb/bench.cpp
   src/algo/noid/noid_gpu.cpp

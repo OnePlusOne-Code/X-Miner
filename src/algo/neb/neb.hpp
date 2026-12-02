@@ -68,7 +68,9 @@ void apply_step(Model& m, const int32_t* gs);
 // The gradient of one sample before the clip (g: kWeights entries). fac (nullable) receives, for layers 5 and 6 in
 // order, the cout errors then the cin inputs (32 + 768 + 2 + 32 = 834 bytes): their outer product is the gradient.
 constexpr int kFactors = 32 + 768 + 2 + 32;
-void sample_grad(const Model& m, const uint8_t* x, int label, int32_t* g, int8_t* fac);
+// skip_dead: stop the backward pass after layer 5 when every layer-5 error is zero (the remaining gradient is then
+// zero, so g is unchanged); for the 0.6.0 subset table, where ~80% of the samples are such.
+void sample_grad(const Model& m, const uint8_t* x, int label, int32_t* g, int8_t* fac, bool skip_dead = false);
 
 // One attempt for a key. g (nullable) receives the clipped gradient.
 Attempt attempt(const Model& m, const DatasetView& ds, const uint8_t key[32], int32_t* g = nullptr);

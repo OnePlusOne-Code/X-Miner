@@ -77,9 +77,14 @@ int benchmark(const xm::Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       }
       const double build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
       char head[200];
-      std::snprintf(head, sizeof head, "GPU %zu %s: nebhash slot %d (%s, %u samples), %s table %u B/row, %.0f ms, %d s", d,
-                    devs[d].name.c_str(), slot, slot ? "TESS" : "Kepler", ds.n, eng.layout().v3 ? "v3" : eng.layout().compact ? "compact" : "wide",
-                    eng.layout().row, build_ms, cfg.benchmark_seconds);
+      char table[64];
+      if (eng.subset())
+        std::snprintf(table, sizeof table, "subset table (%d active samples)", eng.subset_actives());
+      else
+        std::snprintf(table, sizeof table, "%s table %u B/row",
+                      eng.layout().v3 ? "v3" : eng.layout().compact ? "compact" : "wide", eng.layout().row);
+      std::snprintf(head, sizeof head, "GPU %zu %s: nebhash slot %d (%s, %u samples), %s, %.0f ms, %d s", d,
+                    devs[d].name.c_str(), slot, slot ? "TESS" : "Kepler", ds.n, table, build_ms, cfg.benchmark_seconds);
       info("BENCH", head);
       auto t0 = std::chrono::steady_clock::now(), last = t0;
       double total = 0, window = 0, watts = 0;

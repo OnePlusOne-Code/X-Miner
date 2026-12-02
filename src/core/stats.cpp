@@ -13,6 +13,17 @@ void Stats::set_name(int dev, std::string name, int bus) {
   devs_.at(dev).bus = bus;
 }
 
+void Stats::set_group(int dev, int group, const std::string& group_name, int unit) {
+  std::lock_guard<std::mutex> lk(mu_);
+  devs_.at(dev).group = group;
+  devs_.at(dev).unit = unit;
+  if (group >= static_cast<int>(group_names_.size())) {
+    group_names_.resize(group + 1);
+    credit_.resize(group + 1);
+  }
+  group_names_[group] = group_name;
+}
+
 void Stats::add_hashes(int dev, double hashes, double seconds) {
   auto now = Clock::now();
   std::lock_guard<std::mutex> lk(mu_);
@@ -38,9 +49,10 @@ void Stats::share(int dev, bool accepted, bool stale, bool fee_window, double wo
       ++fee_accepted_;
     } else if (work > 0) {
       auto now = Clock::now();
-      credited_.push_back({now, work});
-      credited_total_ += work;
-      while (!credited_.empty() && now - credited_.front().first > std::chrono::hours(24)) credited_.pop_front();
+      auto& c = credit_.at(d.group);
+      c.recent.push_back({now, work});
+      c.total += work;
+      while (!c.recent.empty() && now - c.recent.front().first > std::chrono::hours(24)) c.recent.pop_front();
     }
   } else if (stale) {
     ++d.stale;
@@ -81,20 +93,26 @@ Snapshot Stats::snapshot() const {
   Snapshot out;
   out.uptime_s = std::chrono::duration<double>(now - start_).count();
   out.fee_accepted = fee_accepted_;
-  auto credited = [&](double window_s) {
+  auto credited = [&](const Credit& c, double window_s) {
     auto cutoff = now - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(window_s));
     double w = 0;
-    for (auto it = credited_.rbegin(); it != credited_.rend() && it->first > cutoff; ++it) w += it->second;
+    for (auto it = c.recent.rbegin(); it != c.recent.rend() && it->first > cutoff; ++it) w += it->second;
     double span = std::min(window_s, out.uptime_s);
     return span > 0 ? w / span : 0.0;
   };
-  out.eff_1h = credited(3600);
-  out.eff_24h = credited(86400);
-  out.eff_total = out.uptime_s > 0 ? credited_total_ / out.uptime_s : 0.0;
+  out.groups.resize(group_names_.size());
+  for (size_t g = 0; g < group_names_.size(); ++g) {
+    out.groups[g].name = group_names_[g];
+    out.groups[g].eff_1h = credited(credit_[g], 3600);
+    out.groups[g].eff_24h = credited(credit_[g], 86400);
+    out.groups[g].eff_total = out.uptime_s > 0 ? credit_[g].total / out.uptime_s : 0.0;
+  }
   for (size_t i = 0; i < devs_.size(); ++i) {
     const auto& d = devs_[i];
     DeviceSnapshot ds;
     ds.id = static_cast<int>(i);
+    ds.unit = d.unit >= 0 ? d.unit : static_cast<int>(i);
+    ds.group = d.group;
     ds.name = d.name;
     ds.bus = d.bus;
     ds.hr_now = rate(d.samples, now, 10);
@@ -108,15 +126,28 @@ Snapshot Stats::snapshot() const {
     ds.temp_c = d.temp_c;
     ds.fan_pct = d.fan_pct;
     ds.core_mhz = d.core_mhz;
-    out.hr_now += ds.hr_now;
-    out.hr_1m += ds.hr_1m;
-    out.hr_15m += ds.hr_15m;
-    out.hr_1h += ds.hr_1h;
-    out.accepted += ds.accepted;
-    out.rejected += ds.rejected;
-    out.stale += ds.stale;
+    GroupTotals& g = out.groups.at(d.group);
+    g.hr_now += ds.hr_now;
+    g.hr_1m += ds.hr_1m;
+    g.hr_15m += ds.hr_15m;
+    g.hr_1h += ds.hr_1h;
+    g.accepted += ds.accepted;
+    g.rejected += ds.rejected;
+    g.stale += ds.stale;
+    if (ds.power_w > 0) g.power_w += ds.power_w;
     out.devices.push_back(ds);
   }
+  const GroupTotals& first = out.groups.front();
+  out.hr_now = first.hr_now;
+  out.hr_1m = first.hr_1m;
+  out.hr_15m = first.hr_15m;
+  out.hr_1h = first.hr_1h;
+  out.accepted = first.accepted;
+  out.rejected = first.rejected;
+  out.stale = first.stale;
+  out.eff_1h = first.eff_1h;
+  out.eff_24h = first.eff_24h;
+  out.eff_total = first.eff_total;
   return out;
 }
 

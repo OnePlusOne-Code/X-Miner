@@ -143,7 +143,10 @@ class CudaDevice : public Device {
     return check(cuda().cuModuleLoadData(&module_, blob.data));
   }
   bool add_module(const KernelBlob& blob) override {
-    if (blob.vendor != Vendor::Nvidia || std::string(blob.arch) != info_.arch || !module_) return false;
+    if (blob.vendor != Vendor::Nvidia || !module_) return false;
+    std::string a = blob.arch;  // as load_module: an exact cubin, or PTX no newer than the GPU
+    if (a.rfind("sm_", 0) == 0 && a != info_.arch) return false;
+    if (a.rfind("compute_", 0) == 0 && std::stoi(a.substr(8)) > std::stoi(info_.arch.substr(3))) return false;
     CUmodule m = nullptr;
     if (!check(cuda().cuModuleLoadData(&m, blob.data))) return false;
     added_.push_back(m);

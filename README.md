@@ -18,7 +18,7 @@ BeamHash III (Beam).
 | Nexa (NEXA) | `nexapow` | RETRO BOOMER (TAPE) | `tape` |
 | Evrmore (EVR) | `evrprogpow` | Meowcoin (MEWC) | `meowpow` |
 | Tari (XTM, Cuckaroo29) | `cuckaroo29` | Beam (BEAM) | `beamhash3` |
-| Neural Engine Byte (NEB) | `nebhash` | | |
+| Neural Engine Byte (NEB) | `nebhash` | NEB + Pearl swap (one GPU) | `nebhash+pearlhash` |
 
 Every algorithm is checked against its coin's published test vectors where they exist (ProgPowZ, Octopus and BeamHash III
 have none: GPU against the CPU reference), by a GPU-against-CPU `--selftest`, and with shares accepted on a live pool from
@@ -45,6 +45,7 @@ both an RX 9070 XT and an RTX 3060.
    - `start-tari-kryptex.bat` / `.sh`: Tari (Cuckaroo29) on Kryptex (your Kryptex `krx...` username)
    - `start-beam-2miners.bat` / `.sh`: Beam on 2Miners (your Beam address)
    - `start-neb-2miners.bat` / `.sh`: NEB on 2Miners (your `neb1...` address; `neb-datasets.bin` must stay next to x-miner)
+   - `start-neb-pearl-swap.bat` / `.sh`: NEB on TESS blocks (Rabid Pool, your `neb1...` address) and Pearl on Kepler blocks (Kryptex, your `krx...` username) on the same GPU
    - `start-octopus-kryptex.bat` / `.sh`: Conflux on Kryptex (your Kryptex `krx...` username)
    - `start-karlsen-woolypooly.bat` / `.sh`: Karlsen on WoolyPooly (your `karlsen:...` address)
    - `start-firo-woolypooly.bat` / `.sh`: Firo on WoolyPooly (your FIRO address)
@@ -86,6 +87,7 @@ x-miner --algorithm meowpow --pool meowpow.na.mine.zpool.ca:1327 --wallet BTC_AD
 x-miner --algorithm cuckaroo29 --pool xtm-c29-us.kryptex.network:7040 --wallet krxXXXXXXX --worker rig1
 x-miner --algorithm beamhash3 --pool stratum+ssl://beam.2miners.com:5252 --wallet BEAM_ADDRESS --worker rig1
 x-miner --algorithm nebhash --pool stratum+ssl://neb.2miners.com:19494 --wallet NEB_ADDRESS --worker rig1
+x-miner --algorithm nebhash+pearlhash --pool neb.rabidmining.com:3470 --wallet NEB_ADDRESS --pool2 prl.kryptex.network:7048 --wallet2 krxXXXXXXX --worker rig1
 x-miner --algorithm qhash --pool qtc-us-east.lproute.com:8610 --wallet QTC_ADDRESS --worker rig1
 x-miner --algorithm blake2b --pool us1.alphapool.tech:5555 --wallet ADDRESS --worker rig1
 ```
@@ -207,7 +209,7 @@ RX 9070 XT at a -30% power limit (~237 W), RTX 3060 at its stock 170 W, X-Miner'
 | NexaPow (Nexa) | 64.7 MH/s @ 340 W | 33.3 MH/s @ 168 W | lolMiner: ~95 / ~50; a 1.6 / 5.9 GB table is built on the GPU at start |
 | BeamHash III (Beam) | 38.1 Sol/s @ 274 W | 20.7 Sol/s @ 99 W | 0.4.0; needs ~6 GB of GPU memory |
 | Cuckaroo29 (Tari) | 10.75 g/s @ ~300 W | 4.41 g/s @ 99 W | 0.4.0; lolMiner: ~14 / ~4-5 |
-| nebhash (NEB), Kepler / TESS slot | 50.3 / 53.2 MH/s @ ~320 W (46.9 / 49.7 @ 237 W) | 13.0 / 15.7 MH/s @ 99 W | 0.5.0c (0.5.0b: 40.0 / 36.4, 7.8 / 7.7); the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
+| nebhash (NEB), Kepler / TESS slot | 50.3 / 1,140 MH/s @ ~320 W (46.9 / 1,040-1,090 @ 237 W) | 13.0 / 287 MH/s @ 99 W | 0.6.0 TESS: the subset method below (0.5.0c: 53.2 / 15.7); the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
 | BLAKE2b | 4.63 GH/s | 1.97 GH/s | |
 
 On other GPUs at stock clocks and power (HiveOS rigs; NVIDIA driver 550 / CUDA 12.4, so Parano1d uses its
@@ -292,8 +294,20 @@ Pool certificates are not verified, as with other miners (pools use self-signed 
   bridge in front of your own node. Login `address[.worker]`. The miner needs the network's dataset file
   `neb-datasets.bin` (16 MB, shipped in the packages; `--neb-dataset <path>` elsewhere) and checks it against the pool's
   `dataset_hash`. Each block trains the chain's model and alternates two datasets (Kepler, TESS), so the miner rebuilds
-  its per-model table every block (about 0.2-0.4 s). Hashrate is in attempts per second. Tested on an RTX 3060 and an
+  its per-model table every block (about 0.2-0.5 s). Hashrate is in attempts per second. Tested on an RTX 3060 and an
   RX 9070 XT; other NVIDIA (Pascal and newer) and AMD (RDNA1-4) cards are built but untested for NEB.
+  - TESS blocks (0.6.0): a sample whose layer-5 errors are all zero adds nothing to the digest outside the last layer,
+    and only ~19% of TESS samples have any. For each TESS model the miner tabulates the digest part of every subset of
+    0, 1 or 2 such samples (pairs built on the GPU), and evaluates only the ~36% of nonces whose 16 samples include at
+    most 2 of them; the rest are skipped (an evaluated attempt counts as one hash, a skipped one does not). Kepler
+    (~38% of samples, ~3% of nonces evaluable) keeps the table kernel.
+- nebhash+pearlhash (swap): NEB on TESS blocks, Pearl on Kepler blocks, on the same GPU. `--pool`/`--wallet` (and
+  `--worker`, `--password`) are the NEB pool, `--pool2`/`--wallet2`/`--password2`/`--worker2` the Pearl pool; both stay
+  connected, and the GPU follows the NEB chain's slot with every block (Pearl through a block when the NEB pool has no
+  job or a NEB table fails; NEB on Kepler too while the Pearl pool has no job). TESS blocks are short (a median of ~5 s
+  in December 2026, 4-8% of the time), so a swap rig is mostly a Pearl rig that adds NEB at ~1 GH/s for those seconds.
+  The console, dashboard and API keep rates and shares per algorithm (API `x.groups`; HiveOS gets Pearl as the second
+  algorithm). Use the power limit you use for Pearl.
 - BLAKE2b (Bitcoin Knots RDTS chain): the DATUM gateway's Sia-style stratum, solo through your own DATUM gateway
   or on AlphaPool (`us1.alphapool.tech:5555`). Pool difficulties are sized for Sia-class ASICs, so GPU mining here
   is a lottery.

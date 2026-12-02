@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0 (2026-12-02)
+
+- NEB TESS blocks about 20x faster:
+  - RX 9070 XT: 53 -> 1,140 MH/s stock, 1,040-1,090 at 70% power.
+  - RTX 3060 at 99 W: 15.7 -> 287 MH/s.
+  - Kepler blocks are unchanged.
+  - How it works: a sample whose layer-5 errors are all zero contributes nothing outside the last layer (about 81% of
+    TESS samples). The miner tabulates the digest part of every subset of up to two of the other samples per model
+    (about 0.25-0.45 s, pairs built on the GPU), and evaluates only the nonces whose samples it covers (about 36%).
+  - Every share still matches the CPU reference. `--selftest` checks the method on synthetic and real TESS data.
+- New mode `-a nebhash+pearlhash`: NEB on TESS blocks, Pearl on Kepler blocks, on the same GPU.
+  - New options `--pool2`, `--wallet2`, `--password2` and `--worker2` for the Pearl pool.
+  - If the NEB pool has no job, or a NEB table fails, the GPU mines Pearl for that block.
+  - The console, dashboard and API report each algorithm separately; the API adds `x.groups`.
+  - HiveOS reports Pearl as the second algorithm.
+  - New `start-neb-pearl-swap.bat` / `.sh` launchers.
+  - New `--selftest` check: NEB and Pearl kernels together on one GPU.
+- The dashboard's gauge follows the algorithm being mined, and its chart draws each algorithm on its own scale.
+
 ## 0.5.0c (2026-12-01)
 
 - NEB (nebhash) much faster on both vendors; every share still matches the CPU reference bit for bit:

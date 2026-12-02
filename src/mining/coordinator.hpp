@@ -61,33 +61,95 @@ void tell_unit(E* eng, size_t unit, size_t units) {
   }
 }
 
+// Optional traits hooks for modes that mine more than one algorithm (the nebhash+pearlhash swap):
+//   static constexpr int kStreams;                       // algorithms; stats and rates are kept per algorithm
+//   static int stream(const Job&);                       // the algorithm a job belongs to (0 .. kStreams-1)
+//   static const char* stream_name(int);                 // shown after the GPU name in the stats table
+//   static std::string check_config(const Config&);      // extra option checks: an error, or empty
+//   static std::unique_ptr<Pool> make_pool(const Config&, typename Pool::ResultFn);   // the user's pool
+//   static FeePlan fee_plan();                           // the dev-fee plan (default: fee_plan(kName))
+//   static std::unique_ptr<Pool> make_fee_pool(const FeePlan&, typename Pool::ResultFn);
+//   static int engine_stream(const Engine&);             // the algorithm the engine mines after set_job (it may fall
+//                                                        // back from the job's own one), else stream(job)
+template <class T, class = void>
+struct streams_of : std::integral_constant<int, 1> {};
+template <class T>
+struct streams_of<T, std::void_t<decltype(T::kStreams)>> : std::integral_constant<int, T::kStreams> {};
+template <class T, class = void>
+struct has_make_pool : std::false_type {};
+template <class T>
+struct has_make_pool<T, std::void_t<decltype(T::make_pool(std::declval<const Config&>(),
+                                                           std::declval<typename T::Pool::ResultFn>()))>>
+    : std::true_type {};
+template <class T, class = void>
+struct has_fee_hooks : std::false_type {};
+template <class T>
+struct has_fee_hooks<T, std::void_t<decltype(T::fee_plan()),
+                                    decltype(T::make_fee_pool(std::declval<const FeePlan&>(),
+                                                              std::declval<typename T::Pool::ResultFn>()))>>
+    : std::true_type {};
+template <class T, class = void>
+struct has_engine_stream : std::false_type {};
+template <class T>
+struct has_engine_stream<T, std::void_t<decltype(T::engine_stream(std::declval<const typename T::Engine&>()))>>
+    : std::true_type {};
+template <class T, class = void>
+struct has_check_config : std::false_type {};
+template <class T>
+struct has_check_config<T, std::void_t<decltype(T::check_config(std::declval<const Config&>()))>> : std::true_type {};
+
 template <class T>
 int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
   using Pool = typename T::Pool;
   using Job = typename T::Job;
   using Share = typename T::Share;
+  constexpr int kStreams = streams_of<T>::value;
+  auto stream_of = [](const Job& j) {
+    if constexpr (kStreams > 1) return T::stream(j);
+    else return (static_cast<void>(j), 0);
+  };
   auto& stop = stop_flag();
   if (cfg.pools.empty() || cfg.wallet.empty()) {
     error("POOL", std::string(T::kName) + " needs --pool and --wallet");
     return 2;
   }
+  if constexpr (has_check_config<T>::value) {
+    if (std::string e = T::check_config(cfg); !e.empty()) {
+      error("POOL", e);
+      return 2;
+    }
+  }
 
-  Stats stats(devs.size());
-  for (size_t i = 0; i < devs.size(); ++i) stats.set_name(static_cast<int>(i), devs[i].name, devs[i].pci_bus);
+  // Stats unit u = stream * GPUs + GPU index (one row per GPU and algorithm).
+  const size_t n_dev = devs.size();
+  Stats stats(n_dev * kStreams);
+  for (int s = 0; s < kStreams; ++s)
+    for (size_t i = 0; i < n_dev; ++i) {
+      std::string name = devs[i].name;
+      if constexpr (kStreams > 1) {
+        name += std::string(" · ") + T::stream_name(s);
+        stats.set_group(static_cast<int>(s * n_dev + i), s, T::stream_name(s), static_cast<int>(i));
+      }
+      stats.set_name(static_cast<int>(s * n_dev + i), name, devs[i].pci_bus);
+    }
   std::mutex rs_mu;
   RunState rs;
   rs.algorithm = T::kName;
-  FeePlan plan = fee_plan(T::kName);
-  if (const FeeTarget* ft = fee_target(T::kName); ft && ft->percent <= 0)
+  FeePlan plan;
+  if constexpr (has_fee_hooks<T>::value) plan = T::fee_plan();
+  else plan = fee_plan(T::kName);
+  if (plan.enabled) {
+  } else if (const FeeTarget* ft = fee_target(T::kName); ft && ft->percent <= 0)
     info("FEE", std::string("no dev fee on ") + T::kName);
-  else if (!plan.enabled)
+  else
     warn("FEE", "no developer wallet in this build: the dev fee is off");
 
   auto on_result = [&](bool fee) {
     return [&, fee](bool ok, const std::string& err, const std::string& job, int dev, double work) {
       const bool stale = !ok && T::is_stale(err);
       stats.share(dev, ok, stale, fee, work);
-      const std::string who = fee ? "dev fee share" : "share", unit = "unit " + std::to_string(dev);
+      std::string who = fee ? "dev fee share" : "share", unit = "unit " + std::to_string(dev % int(n_dev ? n_dev : 1));
+      if constexpr (kStreams > 1) who = std::string(T::stream_name(dev / int(n_dev ? n_dev : 1))) + " " + who;
       if (ok) {
         log_line(Tone::Ok, "LOCK", who + " accepted  " + unit + "  job " + job);
         record_event("LOCK", unit + " · " + who + " accepted");
@@ -100,9 +162,16 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       }
     };
   };
-  Pool pool(cfg.pools, cfg.login(), cfg.password, on_result(false));
+  std::unique_ptr<Pool> user_pool;
+  if constexpr (has_make_pool<T>::value) user_pool = T::make_pool(cfg, on_result(false));
+  else user_pool = std::make_unique<Pool>(cfg.pools, cfg.login(), cfg.password, on_result(false));
+  Pool& pool = *user_pool;
   pool.start();
-  FeeRouter<Pool, Job> router(pool, plan, on_result(true));
+  typename FeeRouter<Pool, Job>::Factory fee_factory;
+  if constexpr (has_fee_hooks<T>::value) fee_factory = [](const FeePlan& p, typename Pool::ResultFn cb) {
+    return T::make_fee_pool(p, std::move(cb));
+  };
+  FeeRouter<Pool, Job> router(pool, plan, on_result(true), fee_factory);
 
   std::unique_ptr<ApiServer> api;
   if (cfg.api_enable) {
@@ -147,7 +216,9 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
   for (auto& h : hot) h = false;
 
   std::vector<std::thread> workers;
-  std::vector<std::atomic<double>> rates(devs.size());
+  std::vector<std::atomic<double>> rates(n_dev * kStreams);  // per stats unit
+  std::vector<std::atomic<int>> cur_stream(n_dev);  // the algorithm each GPU mines now (its power goes to that row)
+  for (auto& c : cur_stream) c = 0;
   for (auto& r : rates) r = 0;
   for (size_t i = 0; i < devs.size(); ++i) {
     workers.emplace_back([&, i] {
@@ -191,10 +262,13 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       uint64_t have = 0, rejects_seen = 0, wd_passes = 0;
       bool job_fee = false;
       double rate = 0;
+      int stream = 0;  // the algorithm of the current job
+      auto su = [&] { return static_cast<int>(stream * n_dev + i); };
       while (!stop && !retired[i]) {
         if (hot[i]) {
           last_progress[i] = 0;  // paused, not stalled
-          rates[i] = rate = 0;
+          for (int s = 0; s < kStreams; ++s) rates[s * n_dev + i] = 0;
+          rate = 0;
           std::this_thread::sleep_for(std::chrono::milliseconds(250));
           continue;
         }
@@ -220,6 +294,14 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
           }
           have = ver;
           job_fee = fee;
+          int ns = stream_of(job);
+          if constexpr (has_engine_stream<T>::value) ns = T::engine_stream(*eng);
+          if (ns != stream) {  // another algorithm: its own rate from scratch
+            rates[su()] = 0;
+            rate = 0;
+            stream = ns;
+            cur_stream[i] = ns;
+          }
           last_progress[i] = steady_s();  // a long job setup (DAG or table build) is progress, not a stall
         }
         std::vector<Share> shares;
@@ -240,12 +322,12 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
         }
         errors = 0;
         last_progress[i] = steady_s();
-        stats.add_hashes(static_cast<int>(i), h, dt);
+        stats.add_hashes(su(), h, dt);
         rate = rate == 0 ? h / dt : 0.9 * rate + 0.1 * (h / dt);
-        rates[i] = rate;
+        rates[su()] = rate;
         for (const auto& s : shares) {
           if (s.is_block) log_line(Tone::Gold, "BLCK", "block candidate found by " + unit + "!");
-          router.with_pool(job_fee, [&](Pool& p) { T::submit(p, s, static_cast<int>(i), rate); });
+          router.with_pool(job_fee, [&](Pool& p) { T::submit(p, s, su(), rate); });
         }
         if constexpr (T::kCpuRejectIsError) {
           if (eng->cpu_rejects() != rejects_seen) {
@@ -269,8 +351,10 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
     for (size_t i = 0; i < devs.size(); ++i) {
       if (retired[i]) continue;  // a lost GPU: its sensors may block in the driver, and its rate is gone
       auto r = sensors.read(i);
-      stats.sensors(static_cast<int>(i), r.power_w, r.temp_c, r.fan_pct, r.core_mhz);
-      total += rates[i];
+      for (int s = 0; s < kStreams; ++s)  // the idle algorithm's row draws no power
+        stats.sensors(static_cast<int>(s * n_dev + i), s == cur_stream[i] ? r.power_w : 0.0, r.temp_c, r.fan_pct,
+                      r.core_mhz);
+      total += rates[i];  // the first algorithm's rate (reported to its pool)
       const int off = cfg.off_temp_for(i), resume = cfg.resume_temp_for(i);
       const std::string unit = "unit " + std::to_string(i);
       if (off > 0 && r.temp_c >= off && !hot[i]) {
@@ -290,7 +374,7 @@ int run_mining(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs) {
       double t = last_progress[i];
       if (retired[i] || t <= 0 || steady_s() - t <= kStallSeconds) continue;
       retired[i] = true;
-      rates[i] = 0;
+      for (int s = 0; s < kStreams; ++s) rates[s * n_dev + i] = 0;
       last_progress[i] = 0;
       size_t live = 0;
       for (size_t j = 0; j < devs.size(); ++j) live += started[j] && !retired[j];

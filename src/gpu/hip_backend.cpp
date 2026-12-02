@@ -127,9 +127,22 @@ class HipDevice : public Device {
   bool load_module(const KernelBlob& blob) override {
     if (blob.vendor != Vendor::Amd || info_.arch != blob.arch) return false;
     funcs_.clear();
-    if (module_ && hip().hipModuleUnload) hip().hipModuleUnload(module_);  // run-time compiled modules are replaced
+    if (hip().hipModuleUnload) {  // run-time compiled modules are replaced
+      if (module_) hip().hipModuleUnload(module_);
+      for (hipModule_t m : added_) hip().hipModuleUnload(m);
+    }
     module_ = nullptr;
+    added_.clear();
     return check(hip().hipModuleLoadData(&module_, blob.data));
+  }
+  // A second kernel set next to the loaded one (swap modes: NEB and Pearl on the same GPU).
+  bool add_module(const KernelBlob& blob) override {
+    if (blob.vendor != Vendor::Amd || info_.arch != blob.arch || !module_) return false;
+    hipModule_t m = nullptr;
+    if (!check(hip().hipModuleLoadData(&m, blob.data))) return false;
+    added_.push_back(m);
+    funcs_.clear();
+    return true;
   }
   bool launch(const char* kernel, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
               unsigned shared, void** args) override {
@@ -138,7 +151,10 @@ class HipDevice : public Device {
     if (it != funcs_.end()) {
       f = it->second;
     } else {
-      if (!check(hip().hipModuleGetFunction(&f, module_, kernel))) return false;
+      for (hipModule_t m : added_)
+        if (hip().hipModuleGetFunction(&f, m, kernel) == 0) break;
+        else f = nullptr;
+      if (!f && !check(hip().hipModuleGetFunction(&f, module_, kernel))) return false;
       funcs_[kernel] = f;
     }
     return check(hip().hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, cur_ ? stream2_ : stream_, args, nullptr));
@@ -200,6 +216,7 @@ class HipDevice : public Device {
   hipEvent_t event2_ = nullptr;
   bool cur_ = false;               // launches go to stream2_
   hipModule_t module_ = nullptr;
+  std::vector<hipModule_t> added_;  // add_module()
   std::map<std::string, hipFunction_t> funcs_;
   std::string err_;
 };

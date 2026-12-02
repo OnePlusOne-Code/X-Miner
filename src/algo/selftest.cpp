@@ -22,6 +22,7 @@
 #include "algo/c29/c29_gpu.hpp"
 #include "algo/neb/dataset.hpp"
 #include "algo/neb/neb_gpu.hpp"
+#include "algo/neb/subset.hpp"
 #include "algo/noid/noid_gpu.hpp"
 #include "algo/octopus/octopus_gpu.hpp"
 #include "algo/pearl/pearl_gpu.hpp"
@@ -195,9 +196,139 @@ bool neb_check(gpu::Device& dev, std::string& detail) {
       }
     }
   }
+  // The subset kernel (kernels/neb/neb_sub.h) evaluates only the nonces with at most 2 distinct active samples: over
+  // 2^18 nonces (2^11 on real TESS data) its hits must equal the CPU's among exactly those nonces, and its evaluated count must be exact. The
+  // model has layer-5 rows 2-31 saturated and rows 0-1 alternating +-1 (about half the samples active, so about 0.2%
+  // of the nonces qualify, with K = 0, 1 and 2 all present).
+  std::vector<Case> sub;
+  {
+    Case c{"subset synthetic", sv, {}};
+    uint8_t seed[32] = {9};
+    neb::init_model(seed, c.m);
+    for (int o = 0; o < 32; ++o)
+      for (int q = 0; q < 768; ++q) c.m.w[1360 + o * 768 + q] = int8_t(o >= 2 ? 7 : ((q & 1) ? 1 : -1));
+    sub.push_back(c);
+    neb::DatasetView tess;
+    if (real.count() > 1 && real.view(1, tess)) {
+      // on real data the active fraction depends on the model: row 0 of layer 5 alternating +-1, row 1 alternating
+      // on its first m inputs and saturated on the rest, rows 2-31 saturated; take the first m (doubling) that leaves
+      // at least 5% of the samples active (on the 2026-11 TESS data: m = 256, 8% active, 87% of the nonces evaluable,
+      // a quarter of them with K = 2; 2^11 nonces keep the CPU side short)
+      for (int m = 8; m <= 768; m *= 2) {
+        Case r{"subset TESS", tess, c.m};
+        for (int q = 0; q < 768; ++q) r.m.w[1360 + 768 + q] = int8_t(q >= m ? 7 : ((q & 1) ? 1 : -1));
+        uint32_t na = 0, ns = 0;
+        for (uint32_t i = 0; i < tess.n; i += 7, ++ns)
+          na += neb::sample_parts(r.m, tess.rec + size_t(i) * neb::kRecord).active;
+        const double ef = neb::eval_fraction(double(na) / double(ns));
+        if (double(na) >= 0.05 * double(ns) && ef >= 0.02) {
+          sub.push_back(r);
+          break;
+        }
+      }
+    }
+  }
+  eng.set_subset_policy(1);
+  size_t evaluated_total = 0;
+  for (const auto& c : sub) {
+    if (!eng.set_model(c.m, c.ds, detail)) return false;
+    std::vector<int8_t> active(c.ds.n);
+    for (uint32_t i = 0; i < c.ds.n; ++i) active[i] = neb::sample_parts(c.m, c.ds.rec + size_t(i) * neb::kRecord).active;
+    const uint32_t kS = c.ds.n == sv.n ? 1u << 18 : 1u << 11;
+    std::vector<uint32_t> ev;
+    std::vector<neb::H32> tk;
+    for (uint32_t k = 0; k < kS; ++k) {
+      auto h = header;
+      std::memcpy(h.data() + 76, &k, 4);
+      const auto key = blake3::hash(h.data(), 80);
+      uint32_t idx[neb::kNb];
+      neb::indices(key.data(), c.ds.n, idx);
+      int na = 0;
+      uint32_t first = 0;
+      bool dup = false;
+      for (int b = 0; b < neb::kNb; ++b)
+        if (active[idx[b]]) {
+          if (na == 1 && idx[b] == first) dup = true;
+          if (na == 0) first = idx[b];
+          ++na;
+        }
+      if (na > 2 || dup) continue;
+      ev.push_back(k);
+      tk.push_back(neb::attempt(c.m, c.ds, key.data()).ticket);
+    }
+    evaluated_total += ev.size();
+    if (ev.size() < 8) {
+      detail = c.name + ": only " + std::to_string(ev.size()) + " evaluable nonces (1 wrong results)";
+      return false;
+    }
+    auto sorted = tk;
+    std::sort(sorted.begin(), sorted.end(), [&](const neb::H32& a, const neb::H32& b) { return le(a, b) && a != b; });
+    for (size_t rank : {size_t(0), size_t(3), std::min(sorted.size() / 2, size_t(1000)), std::min(sorted.size() - 1, size_t(4000))}) {
+      std::vector<uint32_t> got, want;
+      uint32_t evaluated = 0;
+      if (!eng.scan(header, 0, kS, sorted[rank], got, detail, &evaluated)) return false;
+      for (size_t i = 0; i < ev.size(); ++i)
+        if (le(tk[i], sorted[rank])) want.push_back(ev[i]);
+      std::sort(got.begin(), got.end());
+      if (got != want || evaluated != ev.size()) {
+        detail = c.name + ": " + std::to_string(got.size()) + " GPU hits instead of " + std::to_string(want.size()) +
+                 ", " + std::to_string(evaluated) + " evaluated instead of " + std::to_string(ev.size()) +
+                 " (1 wrong results)";
+        return false;
+      }
+    }
+  }
+  eng.set_subset_policy(0);
+  char buf[160];
+  std::snprintf(buf, sizeof buf, "%zu models x %u nonces, %zu subset models (%zu evaluable nonces) equal to the CPU (%.0f ms)",
+                cases.size(), kN, sub.size(), evaluated_total, ms_since(t0));
+  detail = buf;
+  return true;
+}
+
+// NEB + Pearl swap: both engines on one GPU, initialised as the swap mode does (Pearl's kernels load in place of NEB's,
+// which are then added back). A NEB subset scan of 2^16 nonces against a bound every attempt meets must report
+// exactly the evaluated nonces, and a Pearl pass must still match the CPU.
+bool swap_check(gpu::Device& dev, std::string& detail) {
+  auto t0 = std::chrono::steady_clock::now();
+  neb::Engine neb_eng(dev, 0x5a9e1f7);
+  pearl::Engine prl(dev, 1024, 1024, 0x5e1f7e57);
+  if (!neb_eng.init(detail) || !prl.init(detail)) return false;
+  if (!gpu::add_kernels(dev, "neb", detail)) return false;
+  const auto syn = neb::synthetic_dataset(2048);
+  const neb::DatasetView sv{syn.data(), 2048};
+  neb::Model m;
+  uint8_t seed[32] = {9};
+  neb::init_model(seed, m);
+  for (int o = 0; o < 32; ++o)
+    for (int q = 0; q < 768; ++q) m.w[1360 + o * 768 + q] = int8_t(o >= 2 ? 7 : ((q & 1) ? 1 : -1));
+  neb_eng.set_subset_policy(1);
+  if (!neb_eng.set_model(m, sv, detail)) return false;
+  std::array<uint8_t, 80> header{};
+  for (int i = 0; i < 80; ++i) header[i] = uint8_t(i * 29 + 5);
+  neb::H32 all;
+  all.fill(0xff);
+  std::vector<uint32_t> got;
+  uint32_t evaluated = 0;
+  if (!neb_eng.scan(header, 0, 1u << 16, all, got, detail, &evaluated)) return false;
+  if (got.size() != evaluated || evaluated == 0) {
+    detail = "NEB next to Pearl: " + std::to_string(got.size()) + " hits for " + std::to_string(evaluated) +
+             " evaluated attempts (1 wrong results)";
+    return false;
+  }
+  pearl::Job job;
+  job.id = "selftest";
+  for (int i = 0; i < 76; ++i) job.header[i] = static_cast<uint8_t>(i * 37 + 11);
+  job.share_nbits = 0x2000ffff;
+  std::vector<pearl::Share> shares;
+  if (!prl.set_job(job, detail) || prl.iterate(shares, detail) == 0) return false;
+  if (shares.empty() || prl.cpu_rejects()) {
+    detail = "Pearl next to NEB: " + std::to_string(prl.cpu_rejects()) + " tiles differ from the CPU (1 wrong results)";
+    return false;
+  }
   char buf[128];
-  std::snprintf(buf, sizeof buf, "%zu models x %u nonces equal to the CPU reference (%.0f ms)", cases.size(), kN,
-                ms_since(t0));
+  std::snprintf(buf, sizeof buf, "NEB subset (%u attempts) and Pearl (%zu tiles) on one GPU (%.0f ms)", evaluated,
+                shares.size(), ms_since(t0));
   detail = buf;
   return true;
 }
@@ -679,7 +810,7 @@ int run_selftest(const std::vector<gpu::DeviceInfo>& devices, const std::vector<
     const char* algo;
     bool (*fn)(gpu::Device&, std::string&);
   };
-  const Check checks[] = {{"pearlhash", pearl_check}, {"noid", noid_check}, {"blake2b", blake2b_check}, {"quantus", quantus_check}, {"kawpow", kawpow_check}, {"firopow", firopow_check}, {"evrprogpow", evrmore_check}, {"meowpow", meowpow_check}, {"progpow-epic", epic_check}, {"progpowz", zano_check}, {"etchash", etchash_check}, {"autolykos2", autolykos_check}, {"octopus", octopus_check}, {"fishhash", fishhash_check}, {"karlsenhashv2", karlsen_check}, {"xelishashv3", xelis_check}, {"qhash", qhash_check}, {"nexapow", nexa_check}, {"cuckaroo29", c29_check}, {"beamhash3", beam_check}, {"nebhash", neb_check}};
+  const Check checks[] = {{"pearlhash", pearl_check}, {"noid", noid_check}, {"blake2b", blake2b_check}, {"quantus", quantus_check}, {"kawpow", kawpow_check}, {"firopow", firopow_check}, {"evrprogpow", evrmore_check}, {"meowpow", meowpow_check}, {"progpow-epic", epic_check}, {"progpowz", zano_check}, {"etchash", etchash_check}, {"autolykos2", autolykos_check}, {"octopus", octopus_check}, {"fishhash", fishhash_check}, {"karlsenhashv2", karlsen_check}, {"xelishashv3", xelis_check}, {"qhash", qhash_check}, {"nexapow", nexa_check}, {"cuckaroo29", c29_check}, {"beamhash3", beam_check}, {"nebhash", neb_check}, {"nebhash+pearlhash", swap_check}};
   for (size_t i = 0; i < devices.size(); ++i) {
     const size_t id = i < ids.size() ? ids[i] : i;
     auto dev = gpu::open(devices[i]);

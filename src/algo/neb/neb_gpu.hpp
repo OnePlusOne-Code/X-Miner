@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "algo/neb/neb.hpp"
+#include "algo/neb/subset.hpp"
 #include "algo/neb/work.hpp"
 #include "gpu/gpu.hpp"
 
@@ -33,13 +34,21 @@ bool v3_fits(uint32_t n, size_t bytes);
 // Builds the rows of every sample of ds for model m (all CPU threads). Returns the layout and the bytes.
 TableLayout build_table(const Model& m, const DatasetView& ds, std::vector<uint8_t>& rows);
 
-// A built table, shared by every GPU of the rig.
+constexpr double kSubsetMinEval = 0.10;
+
+// A built table, shared by every GPU of the rig: the subset table (src/algo/neb/subset.hpp) when the model allows it,
+// else the factor rows.
 struct BuiltTable {
+  bool subset = false;
+  SubsetTable sub;
   TableLayout layout;
   std::vector<uint8_t> rows;
 };
-// The table of (model, slot) on ds, built once per process and shared (the last few are kept); null if the build ran
-// out of memory.
+// Builds the table of model m on ds. policy: 0 = the subset table when at least kSubsetMinEval of the nonces can be
+// evaluated with it, 1 = always the subset table, -1 = never (XM_NEB_SUBSET=1/0 overrides). Null when out of memory.
+std::shared_ptr<BuiltTable> build_any_table(const Model& m, const DatasetView& ds, int policy);
+// The table of (model, slot) on ds (policy 0), built once per process and shared (the last few are kept); null if the
+// build ran out of memory.
 std::shared_ptr<const BuiltTable> shared_table(const Model& m, const DatasetView& ds, const H32& weights_hash, int slot);
 uint64_t table_builds();  // tables built so far (tests)
 
@@ -59,17 +68,30 @@ class Engine {
   bool set_table(const std::shared_ptr<const BuiltTable>& t, const Model& m, const DatasetView& ds, std::string& err);
   bool set_job(const Job& job, std::string& err);
   // Raw scan: the nonces start .. start+count-1 of an 80-byte header (nonce bytes ignored) whose ticket <= bound.
+  // In subset mode only the nonces with at most 2 active samples are evaluated; *evaluated (if given) gets their count.
   bool scan(const std::array<uint8_t, 80>& header, uint32_t start, uint32_t count, const H32& bound,
-            std::vector<uint32_t>& nonces, std::string& err);
+            std::vector<uint32_t>& nonces, std::string& err, uint32_t* evaluated = nullptr);
   // Mines `batch` attempts of the current job; appends CPU-verified shares; returns attempts done (0 = error).
   double iterate(uint32_t batch, std::vector<Share>& shares, std::string& err);
   uint64_t cpu_rejects() const { return cpu_rejects_; }
+  bool subset() const { return subset_; }
+  int subset_actives() const { return int(actives_); }
+  // The subset kernel is used for a model when at least kSubsetMinEval of the nonces can be evaluated by it (TESS:
+  // ~38%, Kepler: ~3%). policy: 0 auto, 1 always, -1 never (XM_NEB_SUBSET=1/0 overrides).
+  void set_subset_policy(int policy) { subset_policy_ = policy; }
   const TableLayout& layout() const { return layout_; }
 
  private:
   gpu::Device& dev_;
   uint64_t seed_;
   gpu::DevPtr d_rows_ = 0, d_hits_ = 0;
+  // subset mode (kernels/neb/neb_sub.h)
+  bool subset_ = false;
+  int subset_policy_ = 0;
+  gpu::DevPtr d_rank_ = 0, d_tab_ = 0, d_l6_ = 0;
+  gpu::DevPtr d_kf_ = 0, d_lane_ = 0;  // per-entry digest constants and lanes (subset pair builds)
+  size_t tab_bytes_ = 0;
+  uint32_t actives_ = 0;
   size_t rows_bytes_ = 0;
   TableLayout layout_;
   Model model_;

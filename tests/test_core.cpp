@@ -84,6 +84,48 @@ TEST(cli_srbminer_style_flags) {
   CHECK(parse_args(2, const_cast<char**>(bad), c2).has_value());
 }
 
+// 0.6.0 swap mode: the second pool (Pearl) has its own pool, wallet and password; its worker defaults to --worker.
+TEST(cli_second_pool_flags) {
+  const char* argv[] = {"x-miner", "-a", "neb+pearl", "--pool", "n.example:1", "--wallet", "nebW", "--worker", "rig1",
+                        "--pool2", "p.example:2", "--wallet2", "krxP", "--password2", "x2"};
+  Config c;
+  CHECK(!parse_args(15, const_cast<char**>(argv), c));
+  CHECK(find_algorithm(c.algorithm) && std::string(find_algorithm(c.algorithm)->name) == "nebhash+pearlhash");
+  CHECK_EQ(c.pools2.size(), size_t(1));
+  CHECK_EQ(c.pools2[0].port, 2);
+  CHECK_EQ(c.login2(), std::string("krxP.rig1"));
+  CHECK_EQ(c.password2, std::string("x2"));
+  c.worker2 = "rig2";
+  CHECK_EQ(c.login2(), std::string("krxP.rig2"));
+}
+
+// 0.6.0 swap mode: rows of two algorithms keep separate totals (their rates do not add up); the first is the top level.
+TEST(stats_groups_keep_separate_totals) {
+  Stats st(2);
+  st.set_group(0, 0, "nebhash", 0);
+  st.set_group(1, 1, "pearlhash", 0);
+  st.add_hashes(0, 4e8, 1.0);
+  st.add_hashes(1, 1e14, 1.0);
+  st.share(0, true, false, false, 2.0);
+  st.share(1, true, false, false, 5.0);
+  st.share(1, false, true, false);
+  st.sensors(0, 150, 60, 50, 2000);
+  st.sensors(1, 0, 60, 50, 2000);
+  Snapshot s = st.snapshot();
+  CHECK_EQ(s.groups.size(), size_t(2));
+  CHECK_EQ(s.groups[1].name, std::string("pearlhash"));
+  CHECK(s.groups[0].hr_1m > 3e8 && s.groups[0].hr_1m < 5e8);
+  CHECK(s.groups[1].hr_1m > 9e13);
+  CHECK(s.hr_1m == s.groups[0].hr_1m);
+  CHECK_EQ(s.groups[1].accepted, uint64_t(1));
+  CHECK_EQ(s.groups[1].stale, uint64_t(1));
+  CHECK_EQ(s.accepted, uint64_t(1));
+  CHECK(s.groups[0].eff_total > 0 && s.groups[1].eff_total > s.groups[0].eff_total);
+  CHECK(s.groups[0].power_w == 150 && s.groups[1].power_w == 0);
+  CHECK_EQ(s.devices[1].unit, 0);
+  CHECK_EQ(s.devices[1].group, 1);
+}
+
 TEST(login_keeps_existing_worker) {
   Config c;
   c.wallet = "krxABC.XSF1";

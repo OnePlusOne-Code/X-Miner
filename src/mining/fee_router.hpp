@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/config.hpp"
@@ -84,10 +85,20 @@ class FeeRouter {
  public:
   using ResultFn = typename Pool::ResultFn;
 
+  // Opens the fee connection; the default logs in to plan.pools with plan.login.
+  using Factory = std::function<std::unique_ptr<Pool>(const FeePlan&, ResultFn)>;
+
   // on_fee_result is the result callback for the fee connection (it should count shares as fee shares).
-  FeeRouter(Pool& user, FeePlan plan, ResultFn on_fee_result)
-      : user_(user), plan_(std::move(plan)), on_fee_result_(std::move(on_fee_result)),
-        sched_(plan_.enabled ? plan_.percent : 0.0, plan_.cycle_s) {}
+  FeeRouter(Pool& user, FeePlan plan, ResultFn on_fee_result, Factory make_fee = {})
+      : user_(user), plan_(std::move(plan)), on_fee_result_(std::move(on_fee_result)), make_fee_(std::move(make_fee)),
+        sched_(plan_.enabled ? plan_.percent : 0.0, plan_.cycle_s) {
+    if constexpr (std::is_constructible_v<Pool, std::vector<PoolEndpoint>, std::string, std::string, ResultFn>) {
+      if (!make_fee_)
+        make_fee_ = [](const FeePlan& p, ResultFn cb) {
+          return std::make_unique<Pool>(p.pools, p.login, p.password, std::move(cb));
+        };
+    }
+  }
   ~FeeRouter() { close_fee(); }
 
   // The job GPUs should mine now. version changes whenever the job or its source changes; fee says which pool the
@@ -126,7 +137,7 @@ class FeeRouter {
       bool window = mining ? sched_.advance(dt) : sched_.in_window();
       // Open the fee connection 20 s ahead so the first fee job is ready when the window starts.
       if (!fee_ && (window || sched_.seconds_to_window() < 20)) {
-        fee_ = std::make_unique<Pool>(plan_.pools, plan_.login, plan_.password, on_fee_result_);
+        fee_ = make_fee_(plan_, on_fee_result_);
         fee_->start();
       }
       bool want_fee = window && fee_ && fee_->job(j, v);
@@ -178,6 +189,7 @@ class FeeRouter {
   Pool& user_;
   FeePlan plan_;
   ResultFn on_fee_result_;
+  Factory make_fee_;
   mutable std::mutex mu_;
   FeeSchedule sched_;
   std::unique_ptr<Pool> fee_;

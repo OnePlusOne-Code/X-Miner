@@ -362,6 +362,8 @@ int main(int argc, char** argv) {
                                         : "unknown algorithm '" + cfg.algorithm + "' (see --list-algorithms)");
     return 2;
   }
+  if ((!cfg.pools2.empty() || !cfg.wallet2.empty()) && std::string(algo->name) != "nebhash+pearlhash")
+    warn("POOL", "--pool2 / --wallet2 are only used by -a nebhash+pearlhash; ignored for " + std::string(algo->name));
   auto all = gpu::all_devices();
   std::vector<gpu::DeviceInfo> devs;
   for (size_t i = 0; i < all.size(); ++i)
@@ -473,7 +475,7 @@ int main(int argc, char** argv) {
     print_section("MISSION START");
     return iron ? run_fishhash(cfg, devs) : run_karlsen(cfg, devs);
   }
-  if (std::string(algo->name) == "nebhash") {
+  if (std::string(algo->name) == "nebhash" || std::string(algo->name) == "nebhash+pearlhash") {
     if (cfg.benchmark) {
       print_section("BENCHMARK");
       return neb::benchmark(cfg, devs);

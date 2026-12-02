@@ -2,11 +2,13 @@
 // Apache-2.0), replayed on the synthetic test dataset of spec/nebhash-v2.md section 8.
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "algo/neb/neb.hpp"
+#include "mining/swap.hpp"
 #include "test.hpp"
 
 using namespace xm;
@@ -382,10 +384,221 @@ TEST(neb_table_cache_builds_once) {
   CHECK_EQ(table_builds() - before, uint64_t(2));
 }
 
+// 0.6.0: the shared table is the subset table when enough nonces can be evaluated with it (a model whose samples are
+// all inactive: every nonce), the factor rows when too few can (every sample active: none), and policy 1/-1 forces it.
+TEST(neb_table_kind_follows_subset_policy) {
+  auto rec = synthetic_dataset(64);
+  DatasetView ds{rec.data(), 64};
+  Model quiet, busy;
+  uint8_t seed[32] = {5};
+  init_model(seed, busy);  // untrained: every sample has layer-5 errors
+  quiet = busy;
+  for (int o = 0; o < 32; ++o)
+    for (int q = 0; q < 768; ++q) quiet.w[1360 + o * 768 + q] = 7;  // saturated layer 5: no layer-5 errors
+  auto busy_t = build_any_table(busy, ds, 0);
+  CHECK(busy_t && !busy_t->subset && busy_t->layout.row > 0);
+  CHECK(sample_parts(busy, rec.data()).active);
+  auto quiet_t = build_any_table(quiet, ds, 0);
+  CHECK(quiet_t && quiet_t->subset && quiet_t->sub.actives * 10 < 64);
+  auto forced = build_any_table(busy, ds, 1);
+  CHECK(forced && forced->subset);
+  auto never = build_any_table(quiet, ds, -1);
+  CHECK(never && !never->subset);
+  H32 key{};
+  key[0] = 9;
+  auto shared = shared_table(quiet, ds, key, 1);
+  CHECK(shared && shared->subset);
+}
+
 // 0.5.0c review fix: the v3 rows hold 16-bit sample indices and 27-bit block offsets; larger tables use another layout.
 TEST(neb_v3_size_limits) {
   CHECK(v3_fits(13404, 10u << 20));
   CHECK(v3_fits(65536, (1u << 27) - 1));
   CHECK(!v3_fits(65537, 1u << 20));
   CHECK(!v3_fits(1000, size_t(1) << 27));
+}
+
+// ---- subset digests (0.6.0): a sample without layer-5 errors has no gradient outside layer 6 ----
+#include "algo/neb/subset.hpp"
+
+TEST(neb_digest_splits_into_active_part_and_layer6) {
+  auto rec = synthetic_dataset(256);
+  DatasetView ds{rec.data(), 256};
+  Model m;
+  uint8_t seed[32] = {5};
+  init_model(seed, m);
+  std::vector<SampleParts> parts(256);
+  for (uint32_t i = 0; i < 256; ++i) parts[i] = sample_parts(m, ds.rec + size_t(i) * kRecord);
+  for (uint32_t n = 0; n < 200; ++n) {
+    uint8_t key[32] = {uint8_t(n), uint8_t(n >> 8), 77};
+    const Attempt ref = attempt(m, ds, key);
+    std::vector<const SampleParts*> act;
+    const SampleParts* all[kNb];
+    for (int b = 0; b < kNb; ++b) {
+      all[b] = &parts[ref.idx[b]];
+      if (all[b]->active) act.push_back(all[b]);
+    }
+    const Lanes d = add_lanes(active_part(act), layer6_part(all));
+    CHECK(digest_bytes(d) == ref.digest);
+  }
+}
+
+// The same on the real TESS dataset with a live 2Miners model (2026-12-01), where most samples are inactive.
+TEST(neb_digest_split_on_live_tess_model) {
+  const std::string path = std::string(XM_TEST_VECTORS) + "/neb-datasets.bin";
+  Datasets data;
+  std::string err;
+  if (!data.load(path, err)) {
+    std::printf("  (skipped: %s)\n", err.c_str());
+    return;
+  }
+  DatasetView ds;
+  CHECK(data.view(1, ds));
+  std::ifstream f(std::string(XM_TEST_VECTORS) + "/neb_model_tess.bin", std::ios::binary);
+  std::vector<uint8_t> packed((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  Model m;
+  CHECK(unpack_model(packed.data(), packed.size(), m));
+  std::vector<SampleParts> parts(ds.n);
+  int inactive = 0;
+  for (uint32_t i = 0; i < ds.n; ++i) {
+    parts[i] = sample_parts(m, ds.rec + size_t(i) * kRecord);
+    inactive += !parts[i].active;
+  }
+  CHECK(inactive > int(ds.n) / 2);
+  for (uint32_t n = 0; n < 100; ++n) {
+    uint8_t key[32] = {uint8_t(n), 9, uint8_t(n >> 8)};
+    const Attempt ref = attempt(m, ds, key);
+    std::vector<const SampleParts*> act;
+    const SampleParts* all[kNb];
+    for (int b = 0; b < kNb; ++b) {
+      all[b] = &parts[ref.idx[b]];
+      if (all[b]->active) act.push_back(all[b]);
+    }
+    CHECK(digest_bytes(add_lanes(active_part(act), layer6_part(all))) == ref.digest);
+  }
+}
+
+// The subset table: the active part of every 0-, 1- and 2-sample subset of a model's active samples, looked up by
+// rank, equals active_part() computed directly; an attempt with K <= 2 active samples then needs no gradient sums.
+TEST(neb_subset_table_matches_direct_sums) {
+  auto rec = synthetic_dataset(96);
+  DatasetView ds{rec.data(), 96};
+  Model m;
+  uint8_t seed[32] = {11};
+  init_model(seed, m);
+  for (int f = 0; f < kWeights; f += 3) m.w[f] = 0;  // sparser errors: some samples inactive, some overlaps
+  SubsetTable t;
+  build_subset_table(m, ds, t);
+  CHECK_EQ(t.rank.size(), size_t(96));
+  CHECK(t.actives > 1);
+  std::vector<SampleParts> parts(96);
+  for (uint32_t i = 0; i < 96; ++i) parts[i] = sample_parts(m, ds.rec + size_t(i) * kRecord);
+  CHECK(t.lookup({}) == active_part({}));
+  std::vector<uint32_t> act;
+  for (uint32_t i = 0; i < 96; ++i)
+    if (parts[i].active) act.push_back(i);
+  CHECK_EQ(int(act.size()), t.actives);
+  for (size_t a = 0; a < act.size(); ++a) {
+    CHECK(t.lookup({t.rank[act[a]]}) == active_part({&parts[act[a]]}));
+    for (size_t b = 0; b < a; ++b)
+      CHECK(t.lookup({t.rank[act[a]], t.rank[act[b]]}) == active_part({&parts[act[a]], &parts[act[b]]}));
+  }
+}
+
+
+// 0.6.0 swap mode: NEB on TESS blocks, Pearl on Kepler blocks; each half falls back to the other when its pool has no
+// job, and a switch changes the job version.
+TEST(neb_swap_routes_by_slot_and_pool) {
+  neb::Job tess, kepler;
+  tess.slot = 1;
+  tess.height = 100;
+  kepler.slot = 0;
+  kepler.height = 101;
+  pearl::Job pj;
+  pj.id = "p7";
+  SwapJob out;
+  uint64_t v = 0;
+  CHECK(pick_swap_job(true, tess, 5, true, pj, 9, out, v));
+  CHECK(!out.pearl && out.neb.height == 100 && out.neb_slot == 1);
+  CHECK(out.has_prl && out.prl.id == "p7");  // the Pearl job rides along: the fallback if NEB fails
+  const uint64_t v_tess = v;
+  CHECK(pick_swap_job(true, kepler, 6, true, pj, 9, out, v));
+  CHECK(out.pearl && out.prl.id == "p7" && out.neb_height == 101 && out.neb_slot == 0);
+  CHECK(v != v_tess);
+  const uint64_t v_kepler = v;
+  CHECK(pick_swap_job(true, neb::Job{}, 7, true, pj, 9, out, v));  // the next Kepler block: the same Pearl job
+  CHECK(out.pearl && v == v_kepler);
+  CHECK(pick_swap_job(true, kepler, 6, false, pj, 0, out, v));  // no Pearl job: NEB Kepler
+  CHECK(!out.pearl && out.neb.height == 101);
+  CHECK(pick_swap_job(false, tess, 0, true, pj, 9, out, v));  // no NEB job: Pearl
+  CHECK(out.pearl && out.neb_slot == -1);
+  CHECK(!pick_swap_job(false, tess, 0, false, pj, 0, out, v));
+}
+
+// 0.6.0: with the pairs left to the GPU the host table keeps T0 and T1 and hands over each active sample's gradient
+// (dense) with its non-zero entries (CSR); the GPU pairs are checked against the CPU by --selftest.
+TEST(neb_subset_gpu_pairs_inputs) {
+  auto rec = synthetic_dataset(96);
+  DatasetView ds{rec.data(), 96};
+  Model m;
+  uint8_t seed[32] = {11};
+  init_model(seed, m);
+  for (int f = 0; f < kWeights; f += 3) m.w[f] = 0;
+  SubsetTable host, gpu;
+  build_subset_table(m, ds, host);
+  build_subset_table(m, ds, gpu, 0.0, false);
+  CHECK(gpu.gpu_pairs && !host.gpu_pairs);
+  CHECK_EQ(gpu.actives, host.actives);
+  CHECK_EQ(gpu.t.size(), size_t(1 + gpu.actives));
+  CHECK_EQ(host.t.size(), host.entries());
+  for (size_t i = 0; i < gpu.t.size(); ++i) CHECK(gpu.t[i] == host.t[i]);
+  CHECK_EQ(gpu.dense16.size() + gpu.dense.size(), size_t(gpu.actives) * kSubsetEntries);
+  CHECK(gpu.dense.empty() || gpu.dense16.empty());
+  CHECK_EQ(gpu.nz_off.size(), size_t(gpu.actives) * 8 + 1);
+  CHECK_EQ(size_t(gpu.nz_off.back()), gpu.nz_idx.size());
+  for (int r = 0; r < gpu.actives; ++r)
+    for (int l = 0; l < 8; ++l)
+      for (uint32_t i = gpu.nz_off[8 * r + l]; i < gpu.nz_off[8 * r + l + 1]; ++i) CHECK_EQ(gpu.nz_idx[i] & 7, l);
+  size_t nonzero = 0;
+  for (int32_t v : gpu.dense) nonzero += v != 0;
+  for (int16_t v : gpu.dense16) nonzero += v != 0;
+  CHECK_EQ(nonzero, gpu.nz_idx.size());
+  for (int r = 0; r < gpu.actives; ++r)
+    for (uint32_t i = gpu.nz_off[8 * r]; i < gpu.nz_off[8 * r + 8]; ++i)
+      CHECK(gpu.dense_at(gpu.nz_idx[i], r) != 0);
+  CHECK_EQ(subset_entry_constants().size(), size_t(kSubsetEntries));
+  CHECK_EQ(subset_entry_lanes().size(), size_t(kSubsetEntries));
+}
+
+
+// 0.6.0: skipping the conv backward pass for samples without layer-5 errors changes nothing (gradient and factors),
+// on the live TESS model and real data (mostly inactive samples) and an untrained model (all active).
+TEST(neb_sample_grad_skip_dead_is_exact) {
+  Datasets data;
+  std::string err;
+  std::vector<uint8_t> syn = synthetic_dataset(64);
+  DatasetView ds{syn.data(), 64};
+  const bool real = data.load(std::string(XM_TEST_VECTORS) + "/neb-datasets.bin", err) && data.view(1, ds);
+  std::ifstream f(std::string(XM_TEST_VECTORS) + "/neb_model_tess.bin", std::ios::binary);
+  std::vector<uint8_t> packed((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  Model live, fresh;
+  CHECK(unpack_model(packed.data(), packed.size(), live));
+  uint8_t seed[32] = {4};
+  init_model(seed, fresh);
+  std::vector<int32_t> g1(kWeights), g2(kWeights);
+  int8_t f1[kFactors], f2[kFactors];
+  int skipped = 0;
+  for (const Model* m : {&live, &fresh})
+    for (uint32_t i = 0; i < 400 && i < ds.n; ++i) {
+      const uint8_t* r = ds.rec + size_t(i * 17 % ds.n) * kRecord;
+      sample_grad(*m, r, r[kNin], g1.data(), f1);
+      sample_grad(*m, r, r[kNin], g2.data(), f2, true);
+      CHECK(g1 == g2);
+      CHECK(std::memcmp(f1, f2, kFactors) == 0);
+      bool active = false;
+      for (int o = 0; o < 32; ++o) active |= f1[o] != 0;
+      skipped += !active;
+    }
+  if (real) CHECK(skipped > 100);  // the live model's real samples are mostly inactive: the skip path ran
+  else std::printf("  (real TESS data not present: %s; the skip path was checked on synthetic data only)\n", err.c_str());
 }

@@ -183,7 +183,7 @@ void backward_layer(const int8_t* wl, int32_t* gl, Work& W, int i) {
 }
 
 // Forward and backward of one sample, adding its gradient to g.
-void one_sample(const Model& m, Work& W, const uint8_t* x, int label, int32_t* g) {
+void one_sample(const Model& m, Work& W, const uint8_t* x, int label, int32_t* g, bool skip_dead = false) {
   const auto& A = kep1_layers();
   for (int i = 0; i < kLayers; i++) {
     gather_input(W, i, x);
@@ -191,7 +191,14 @@ void one_sample(const Model& m, Work& W, const uint8_t* x, int label, int32_t* g
   }
   Buf& last = W.b[kLayers - 1];
   for (int o = 0; o < 2; o++) last.e[o] = clipi(last.out[o] - (o == label ? kTPos : kTNeg), -8, 7);
-  for (int i = kLayers - 1; i >= 0; i--) backward_layer(m.w.data() + A[i].w_off, g + A[i].w_off, W, i);
+  for (int i = kLayers - 1; i >= 0; i--) {
+    backward_layer(m.w.data() + A[i].w_off, g + A[i].w_off, W, i);
+    if (skip_dead && i == kLayers - 2) {  // layer 5's errors (d) are set by its own backward step
+      bool any = false;
+      for (int o = 0; o < A[i].cout; o++) any |= W.b[i].d[o] != 0;
+      if (!any) return;  // the conv layers would only add zeros
+    }
+  }
 }
 
 }  // namespace
@@ -287,10 +294,10 @@ void apply_step(Model& m, const int32_t* gs) {
   }
 }
 
-void sample_grad(const Model& m, const uint8_t* x, int label, int32_t* g, int8_t* fac) {
+void sample_grad(const Model& m, const uint8_t* x, int label, int32_t* g, int8_t* fac, bool skip_dead) {
   Work W;
   std::fill(g, g + kWeights, 0);
-  one_sample(m, W, x, label, g);
+  one_sample(m, W, x, label, g, skip_dead);
   if (!fac) return;
   for (int i = 0; i < kLayers; i++) {
     const Layer& L = kep1_layers()[i];

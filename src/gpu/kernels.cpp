@@ -8,6 +8,36 @@
 
 namespace xm::gpu {
 
+namespace {
+// The embedded blobs of `algorithm` the device can run, best first: exact matches (AMD code object, NVIDIA cubin), then
+// the AMD family-generic code object, then PTX, the newest version the GPU can run first (e.g. compute_80 before
+// compute_61 on an A100: the older one is a different kernel design for GPUs without the newer instructions).
+// XM_FORCE_PTX=1 skips the cubins (the driver JIT-compiles the PTX with its own, possibly newer, compiler).
+std::vector<const KernelBlob*> candidates(const DeviceInfo& info, const std::string& algorithm) {
+  const bool force_ptx = std::getenv("XM_FORCE_PTX") != nullptr;
+  const std::string generic = info.vendor == Vendor::Amd ? amd_generic_arch(info.arch) : "";
+  std::vector<const KernelBlob*> out;
+  for (int pass = force_ptx ? 1 : 0; pass < 2; ++pass) {
+    std::vector<const KernelBlob*> cand;
+    for (const auto& b : kernel_blobs()) {
+      if (algorithm != b.algorithm || b.vendor != info.vendor) continue;
+      bool ptx = std::string(b.arch).rfind("compute_", 0) == 0;
+      if ((pass == 0) == ptx) continue;
+      if (info.vendor == Vendor::Amd && b.arch != info.arch && b.arch != generic) continue;
+      cand.push_back(&b);
+    }
+    if (pass == 0)  // the exact code object before the generic one
+      std::stable_partition(cand.begin(), cand.end(), [&](const KernelBlob* b) { return b->arch == info.arch; });
+    if (pass == 1)
+      std::stable_sort(cand.begin(), cand.end(), [](const KernelBlob* x, const KernelBlob* y) {
+        return std::atoi(x->arch + 8) > std::atoi(y->arch + 8);
+      });
+    out.insert(out.end(), cand.begin(), cand.end());
+  }
+  return out;
+}
+}  // namespace
+
 bool load_kernels(Device& dev, const std::string& algorithm, std::string& why) {
   const auto& info = dev.info();
   // Developer A/B switch: XM_KERNEL_FILE=<algo>_<arch>.<ext> loads that file instead of the embedded blob when the
@@ -25,30 +55,8 @@ bool load_kernels(Device& dev, const std::string& algorithm, std::string& why) {
       return false;
     }
   }
-  // Exact matches (AMD code object, NVIDIA cubin) first, then the AMD family-generic code object, then PTX. XM_FORCE_PTX=1 skips the cubins (the driver
-  // JIT-compiles the PTX with its own, possibly newer, compiler).
-  // PTX: the newest version the GPU can run first (e.g. compute_80 before compute_61 on an A100: the older one is a
-  // different kernel design for GPUs without the newer instructions).
-  const bool force_ptx = std::getenv("XM_FORCE_PTX") != nullptr;
-  const std::string generic = info.vendor == Vendor::Amd ? amd_generic_arch(info.arch) : "";
-  for (int pass = force_ptx ? 1 : 0; pass < 2; ++pass) {
-    std::vector<const KernelBlob*> cand;
-    for (const auto& b : kernel_blobs()) {
-      if (algorithm != b.algorithm || b.vendor != info.vendor) continue;
-      bool ptx = std::string(b.arch).rfind("compute_", 0) == 0;
-      if ((pass == 0) == ptx) continue;
-      if (info.vendor == Vendor::Amd && b.arch != info.arch && b.arch != generic) continue;
-      cand.push_back(&b);
-    }
-    if (pass == 0)  // the exact code object before the generic one
-      std::stable_partition(cand.begin(), cand.end(), [&](const KernelBlob* b) { return b->arch == info.arch; });
-    if (pass == 1)
-      std::stable_sort(cand.begin(), cand.end(), [](const KernelBlob* x, const KernelBlob* y) {
-        return std::atoi(x->arch + 8) > std::atoi(y->arch + 8);
-      });
-    for (const KernelBlob* b : cand)
-      if (dev.load_module(*b)) return true;
-  }
+  for (const KernelBlob* b : candidates(info, algorithm))
+    if (dev.load_module(*b)) return true;
   why = "no " + algorithm + " kernel for " + info.arch;
   if (!dev.last_error().empty()) why += " (" + dev.last_error() + ")";
   return false;
@@ -68,12 +76,11 @@ bool add_kernels(Device& dev, const std::string& algorithm, std::string& why) {
       return false;
     }
   }
-  const std::string generic = info.vendor == Vendor::Amd ? amd_generic_arch(info.arch) : "";
-  for (const std::string& arch : {info.arch, generic})
-    for (const auto& b : kernel_blobs())
-      if (!arch.empty() && algorithm == b.algorithm && b.vendor == info.vendor && arch == b.arch && dev.add_module(b))
-        return true;
+  // the same choice as load_kernels (PTX included: a swap mode adds NEB next to Pearl on GPUs without a NEB cubin)
+  for (const KernelBlob* b : candidates(info, algorithm))
+    if (dev.add_module(*b)) return true;
   why = "no " + algorithm + " kernel for " + info.arch;
+  if (!dev.last_error().empty()) why += " (" + dev.last_error() + ")";
   return false;
 }
 

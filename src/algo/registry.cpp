@@ -44,6 +44,8 @@ const std::vector<AlgorithmInfo>& algorithms() {
       {"cuckaroo29", "c29,tari,xtm,xtm-c29,cr29", "Tari (XTM, Cuckaroo29)", "@rtc", true},
       {"autolykos2", "ergo,erg,autolykos", "Ergo (ERG)", "@rtc", true},
       {"nebhash", "neb,nebhashv2,kep1", "Neural Engine Byte (NEB)", "neb", true},
+      {"nebhash+pearlhash", "neb+pearl,nebpearl,neb-pearl", "NEB on TESS blocks + Pearl (PRL) on Kepler blocks", "neb",
+       true},
       {"beamhash3", "beam,beamhashiii,beamhash-iii,beamv3,beam-iii", "Beam (BEAM)", "@rtc", true},
   };
   return list;

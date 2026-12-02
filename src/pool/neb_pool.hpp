@@ -64,6 +64,10 @@ class NebPool {
   uint64_t dropped() const { return dropped_.load(); }
   // The BLAKE3 hash (hex) of the dataset file the miner loaded: a pool naming another dataset gets no work.
   static void set_expected_dataset(const std::string& hash_hex);
+  // Called (on the pool thread, so it must not block) for every new model a pool sends: (weights hash, slot, model).
+  // The miner starts building that model's table before the block that uses it begins.
+  using ModelHook = std::function<void(const neb::H32&, int, const std::shared_ptr<const neb::Model>&)>;
+  static void set_model_hook(ModelHook hook);
 
   // Tests: feed a pool line, read what would be sent, and drive the clocks.
   void handle_line_for_test(const std::string& line) { handle(line); }

@@ -6,6 +6,7 @@ Set-Location $root
 
 $version = (Select-String -Path src\core\version.hpp -Pattern '#define XM_VERSION "([^"]+)"').Matches[0].Groups[1].Value
 & .\build.ps1 -Config Release -BuildDir build-release
+if ($LASTEXITCODE) { throw "build failed (exit $LASTEXITCODE): not packaging an older x-miner.exe" }
 $exe = Join-Path $root 'build-release\x-miner.exe'
 if (-not (Test-Path $exe)) { throw "missing $exe (build first)" }
 

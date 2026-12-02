@@ -23,6 +23,10 @@ struct Config {
   std::string wallet;                 // payout address or pool login
   std::string password = "x";
   std::string worker;                 // optional; appended as wallet.worker unless the wallet already has one
+  // The second algorithm of a swap mode (nebhash+pearlhash: the Pearl pool): --pool2, --wallet2, --password2,
+  // --worker2 (the worker defaults to --worker).
+  std::vector<PoolEndpoint> pools2;
+  std::string wallet2, password2 = "x", worker2;
   std::vector<int> gpu_ids;           // empty = all supported devices
   bool api_enable = true;
   std::string api_host = "127.0.0.1";
@@ -49,6 +53,7 @@ struct Config {
   bool version = false;
 
   std::string login() const;          // join_login(wallet, worker)
+  std::string login2() const;         // join_login(wallet2, worker2 or worker)
   int intensity_for(size_t gpu) const;               // 0 = auto
   gpu::TuneRequest tune_for(size_t gpu) const;      // index into the selected GPUs
   int off_temp_for(size_t gpu) const;                // 0 = no thermal pause

@@ -64,7 +64,7 @@
 
   <div class="grid">
     <div class="panel"><span class="corner tl"></span><span class="corner br"></span>
-      <h3>Total hashrate</h3>
+      <h3 id="hrtitle">Total hashrate</h3>
       <svg class="radar" viewBox="0 0 300 300" role="img" aria-label="Hashrate gauge">
         <defs><radialGradient id="scope" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#1d3a8a"/><stop offset="100%" stop-color="#0b1a4a"/></radialGradient></defs>
         <circle cx="150" cy="150" r="140" fill="url(#scope)" stroke="#2b3566" stroke-width="3"/>
@@ -121,15 +121,20 @@ function fmt(h) { const [v, u] = split(h); return v.toFixed(2) + " " + u; }
 function dur(s) { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`; }
 function esc(t) { return String(t).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-const history = [];  // [{t, per-device hashrates}]
+const history = [];  // [{t, per-row hashrates v, their groups g, mixed (several algorithms), active group}]
+let activeGroup = 0;  // swap modes: the algorithm being mined (the gauge keeps it while both rates are 0)
 const $ = id => document.getElementById(id);
 
 function draw() {
   const svg = $("chart"); if (history.length < 2) { svg.innerHTML = ""; return; }
   const n = history[history.length - 1].v.length;
-  let max = 0; history.forEach(p => p.v.forEach(v => { if (v > max) max = v; })); max = max * 1.15 || 1;
+  // Each line on its own scale when the rows mix algorithms (a swap mode's MH/s and TH/s), else one shared scale.
+  const mixed = history[history.length - 1].mixed;
+  const maxOf = d => { let m = 0; history.forEach(p => { if ((p.v[d] || 0) > m) m = p.v[d]; }); return m * 1.15 || 1; };
+  let shared = 0; for (let d = 0; d < n; d++) shared = Math.max(shared, maxOf(d));
   let out = '<g stroke="#2b3566" stroke-width="1"><line x1="0" y1="40" x2="600" y2="40"/><line x1="0" y1="80" x2="600" y2="80"/><line x1="0" y1="120" x2="600" y2="120"/></g>';
   for (let d = 0; d < n; d++) {
+    const max = mixed ? maxOf(d) : shared;
     const pts = history.map((p, i) => `${(i / (history.length - 1) * 600).toFixed(1)},${(160 - (p.v[d] || 0) / max * 150).toFixed(1)}`).join(" ");
     out += `<polyline fill="none" stroke="${COLORS[d % COLORS.length]}" stroke-width="2" points="${pts}"/>`;
   }
@@ -148,20 +153,35 @@ async function tick() {
   $("fee").textContent = x.fee.in_window ? `Dev fee ${x.fee.percent.toFixed(2)}% · active` : `Dev fee ${x.fee.percent.toFixed(2)}%`;
   $("fee").title = x.fee.in_window ? "Mining for the developer now" : `Next fee window in ${dur(x.fee.next_window_s)}`;
   $("pool").textContent = x.pool || "no pool";
-  const [v, u] = split(x.hr.now); $("hr").textContent = v.toFixed(2); $("hru").textContent = u;
-  $("avg").textContent = `1m ${fmt(x.hr["1m"])} · 15m ${fmt(x.hr["15m"])} · 1h ${fmt(x.hr["1h"])}` +
-    (x.effective && x.effective.total > 0 ? ` · pool-credited 1h ${fmt(x.effective["1h"])}` : "");
+  // A swap mode (nebhash+pearlhash) reports one group per algorithm: the gauge shows the one mining now, the line
+  // below each algorithm's averages, the share counters both.
+  const groups = x.groups && x.groups.length > 1 ? x.groups : [{name: x.algorithm, hr: x.hr, effective: x.effective, shares: x.shares}];
+  const multi = groups.length > 1;
+  if (multi) {
+    let best = -1, bestHr = 0;
+    groups.forEach((g, i) => { if (g.hr.now > bestHr) { bestHr = g.hr.now; best = i; } });
+    if (best >= 0) activeGroup = best;
+  } else activeGroup = 0;
+  const G = groups[Math.min(activeGroup, groups.length - 1)];
+  $("hrtitle").textContent = multi ? `Hashrate · mining ${G.name} now` : "Total hashrate";
+  const [v, u] = split(G.hr.now); $("hr").textContent = v.toFixed(2); $("hru").textContent = u;
+  $("avg").innerHTML = groups.map(g => esc((multi ? g.name + ": " : "") + `1m ${fmt(g.hr["1m"])} · 15m ${fmt(g.hr["15m"])} · 1h ${fmt(g.hr["1h"])}` +
+    (g.effective && g.effective.total > 0 ? ` · pool-credited 1h ${fmt(g.effective["1h"])}` : ""))).join("<br>");
   $("avg").title = "Pool-credited = work of your accepted shares; compare with the pool dashboard (noisy for the first hour)";
-  $("acc").textContent = x.shares.accepted; $("rej").textContent = x.shares.rejected + x.shares.stale;
+  let acc = 0, rej = 0; groups.forEach(g => { acc += g.shares.accepted; rej += g.shares.rejected + g.shares.stale; });
+  $("acc").textContent = acc; $("rej").textContent = rej;
+  $("acc").title = multi ? groups.map(g => `${g.name}: ${g.shares.accepted}`).join(" · ") : "";
   let watts = 0; x.devices.forEach(d => { if (d.power > 0) watts += d.power; });
   $("pow").textContent = watts ? watts.toFixed(0) + " W" : "—";
-  if (watts) { const [ev, eu] = split(x.hr.now / watts); $("eff").textContent = ev.toFixed(3) + " " + eu.replace("/s", "/W"); }
+  if (watts) { const [ev, eu] = split(G.hr.now / watts); $("eff").textContent = ev.toFixed(3) + " " + eu.replace("/s", "/W"); }
   else $("eff").textContent = "—";
-  const scale = Math.max(...history.map(p => p.v.reduce((a, b) => a + b, 0)), x.hr.now) * 1.2 || 1;
-  $("arc").setAttribute("stroke-dasharray", `${(x.hr.now / scale * 741).toFixed(0)} 741`);
+  const gi = multi ? activeGroup : -1;
+  const groupSum = p => p.v.reduce((a, b, i) => a + ((gi < 0 || p.g[i] === gi) ? b : 0), 0);
+  const scale = Math.max(...history.filter(p => p.active === gi).map(groupSum), G.hr.now) * 1.2 || 1;
+  $("arc").setAttribute("stroke-dasharray", `${(G.hr.now / scale * 741).toFixed(0)} 741`);
   $("units").innerHTML = x.devices.map((d, i) => {
     const eff = d.power > 0 ? split(d.hr / d.power) : null;
-    return `<tr><td style="color:${COLORS[i % COLORS.length]}">${d.id}</td><td>${esc(d.name)}</td><td style="color:var(--radar)">${fmt(d.hr)}</td>
+    return `<tr><td style="color:${COLORS[i % COLORS.length]}">${d.unit !== undefined ? d.unit : d.id}</td><td>${esc(d.name)}</td><td style="color:var(--radar)">${fmt(d.hr)}</td>
       <td>${d.power > 0 ? d.power.toFixed(0) + " W" : "—"}</td><td style="color:var(--vfin)">${eff ? eff[0].toFixed(3) + " " + eff[1].replace("/s", "/W") : "—"}</td>
       <td>${d.temp >= 0 ? d.temp.toFixed(0) + "°C" : "—"}</td><td>${d.fan >= 0 ? d.fan.toFixed(0) + "%" : "—"}</td>
       <td><span style="color:var(--ok)">${d.accepted}</span> / <span style="color:var(--chest)">${d.rejected + d.stale}</span></td></tr>`; }).join("");
@@ -169,7 +189,8 @@ async function tick() {
   const TAGS = {LOCK: "var(--ok)", MISS: "var(--chest)", JOB: "var(--wing)", FEE: "var(--vfin)", POOL: "var(--radar)"};
   $("log").innerHTML = x.log.slice().reverse().map(l =>
     `<div><span style="color:#5d6896">${esc(l.t)}</span> <span style="color:${TAGS[l.tag] || "var(--radar)"}">${esc(l.tag)}</span> ${esc(l.msg)}</div>`).join("");
-  history.push({t: Date.now(), v: x.devices.map(d => d.hr)}); if (history.length > 1800) history.shift();
+  history.push({t: Date.now(), v: x.devices.map(d => d.hr), g: x.devices.map(d => d.group || 0), mixed: multi, active: gi});
+  if (history.length > 1800) history.shift();
   draw();
 }
 tick(); setInterval(tick, 2000);

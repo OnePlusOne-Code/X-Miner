@@ -12,8 +12,10 @@ nlohmann::json build_summary(const Snapshot& s, const RunState& r) {
   json gpu_hr = json::object();
   json devices = json::array();
   for (const auto& d : s.devices) {
-    gpu_hr["gpu" + std::to_string(d.id)] = d.hr_1m;
+    if (d.group == 0) gpu_hr["gpu" + std::to_string(d.unit)] = d.hr_1m;
     devices.push_back({{"id", d.id},
+                       {"unit", d.unit},
+                       {"group", d.group},
                        {"bus", d.bus},
                        {"name", d.name},
                        {"hr", d.hr_now},
@@ -34,14 +36,36 @@ nlohmann::json build_summary(const Snapshot& s, const RunState& r) {
   out["rig_name"] = "X-Miner";
   out["miner_version"] = XM_VERSION;
   out["mining_time"] = static_cast<long long>(s.uptime_s);
-  out["total_gpu_workers"] = s.devices.size();
-  out["algorithms"] = json::array({{{"name", r.algorithm},
+  size_t workers = 0;
+  for (const auto& d : s.devices) workers += d.group == 0;
+  out["total_gpu_workers"] = workers;
+  out["algorithms"] = json::array({{{"name", s.groups.size() > 1 ? s.groups[0].name : r.algorithm},
                                     {"pool", {{"pool", r.pool}, {"connected", r.connected}}},
                                     {"hashrate", {{"1min", s.hr_1m}, {"15min", s.hr_15m}, {"1hr", s.hr_1h}, {"gpu", gpu_hr}}},
                                     {"shares",
                                      {{"total", s.accepted + s.rejected + s.stale},
                                       {"accepted", s.accepted},
                                       {"rejected", s.rejected + s.stale}}}}});
+  for (size_t gi = 1; gi < s.groups.size(); ++gi) {  // swap modes: the other algorithm, SRBMiner-style
+    const auto& g = s.groups[gi];
+    json ghr = json::object();
+    for (const auto& d : s.devices)
+      if (d.group == int(gi)) ghr["gpu" + std::to_string(d.unit)] = d.hr_1m;
+    ghr["total"] = g.hr_1m;
+    out["algorithms"].push_back({{"name", g.name},
+                                 {"pool", {{"pool", r.pool}, {"connected", r.connected}}},
+                                 {"hashrate", {{"1min", g.hr_1m}, {"15min", g.hr_15m}, {"1hr", g.hr_1h}, {"gpu", ghr}}},
+                                 {"shares",
+                                  {{"total", g.accepted + g.rejected + g.stale},
+                                   {"accepted", g.accepted},
+                                   {"rejected", g.rejected + g.stale}}}});
+  }
+  json groups = json::array();
+  for (const auto& g : s.groups)
+    groups.push_back({{"name", g.name},
+                      {"hr", {{"now", g.hr_now}, {"1m", g.hr_1m}, {"15m", g.hr_15m}, {"1h", g.hr_1h}}},
+                      {"effective", {{"1h", g.eff_1h}, {"24h", g.eff_24h}, {"total", g.eff_total}}},
+                      {"shares", {{"accepted", g.accepted}, {"rejected", g.rejected}, {"stale", g.stale}}}});
   out["x"] = {{"version", XM_VERSION},
               {"vendor", XM_VENDOR},
               {"algorithm", r.algorithm},
@@ -55,6 +79,7 @@ nlohmann::json build_summary(const Snapshot& s, const RunState& r) {
               {"effective", {{"1h", s.eff_1h}, {"24h", s.eff_24h}, {"total", s.eff_total}}},
               {"shares", {{"accepted", s.accepted}, {"rejected", s.rejected}, {"stale", s.stale}}},
               {"devices", devices},
+              {"groups", groups},
               {"log", log}};
   return out;
 }
@@ -78,13 +103,12 @@ std::string num(double v, const char* fmt) {
 void print_stats_table(const Snapshot& s, const RunState& r) {
   auto& c = Console::get();
   c.line({{Tone::Hud, "  ┌─ UNIT ─┬─ DEVICE ─────────────────┬─── HASHRATE ──┬─ POWER ─┬─ EFF ────────┬ TEMP ┬ FAN ┬ A/R ──────┐"}});
-  double watts = 0;
+  const bool multi = s.groups.size() > 1;
   for (const auto& d : s.devices) {
-    if (d.power_w > 0) watts += d.power_w;
     std::string eff = d.power_w > 0 ? format_hashrate(d.hr_now / d.power_w) : "-";
     if (eff != "-") eff.replace(eff.size() - 2, 2, "/W");
     c.line({{Tone::Hud, "  │ "},
-            {Tone::Radar, pad(std::to_string(d.id), 6, true) + " "},
+            {Tone::Radar, pad(std::to_string(d.unit), 6, true) + " "},
             {Tone::Hud, "│ "},
             {Tone::Plain, pad(d.name.substr(0, 24), 24) + " "},
             {Tone::Hud, "│ "},
@@ -112,21 +136,25 @@ void print_stats_table(const Snapshot& s, const RunState& r) {
   else
     std::snprintf(fee, sizeof fee, "dev fee %.2f%% · next window in %s", r.fee_percent,
                   format_duration(r.fee_next_s).c_str());
-  c.line({{Tone::Hud, "  │ "},
-          {Tone::Plain, pad("TOTAL", 34), true},
-          {Tone::Hud, "│ "},
-          {Tone::Radar, pad(format_hashrate(s.hr_now), 13, true) + " ", true},
-          {Tone::Hud, "│ "},
-          {Tone::Plain, pad(watts > 0 ? num(watts, "%.0f W") : "-", 7) + " "},
-          {Tone::Hud, "│ "},
-          {Tone::Dim, pad("1m " + format_hashrate(s.hr_1m) + " · up " + format_duration(s.uptime_s), 37)},
-          {Tone::Hud, "│"}});
+  // one TOTAL per algorithm: a swap mode's NEB and Pearl rates do not add up
+  for (const auto& g : s.groups)
+    c.line({{Tone::Hud, "  │ "},
+            {Tone::Plain, pad(multi ? "TOTAL " + g.name : std::string("TOTAL"), 34), true},
+            {Tone::Hud, "│ "},
+            {Tone::Radar, pad(format_hashrate(g.hr_now), 13, true) + " ", true},
+            {Tone::Hud, "│ "},
+            {Tone::Plain, pad(g.power_w > 0 ? num(g.power_w, "%.0f W") : "-", 7) + " "},
+            {Tone::Hud, "│ "},
+            {Tone::Dim, pad("1m " + format_hashrate(g.hr_1m) + " · up " + format_duration(s.uptime_s), 37)},
+            {Tone::Hud, "│"}});
   c.line({{Tone::Hud, "  └───────────────────────────────────┴───────────────┴─────────┴───────────────────────────────────────┘"}});
-  c.line({{Tone::Dim, "  " + std::string(fee) + " · shares " + std::to_string(s.accepted) + " accepted / " +
-                          std::to_string(s.rejected + s.stale) + " rejected" +
-                          (s.eff_total > 0 ? " · pool-credited 1h " + format_hashrate(s.eff_1h) + ", run " +
-                                                 format_hashrate(s.eff_total)
-                                           : std::string())}});
+  std::string shares;
+  for (const auto& g : s.groups)
+    shares += std::string(shares.empty() ? "" : " · ") + (multi ? g.name + " " : std::string()) + "shares " +
+              std::to_string(g.accepted) + " accepted / " + std::to_string(g.rejected + g.stale) + " rejected" +
+              (g.eff_total > 0 ? " · pool-credited 1h " + format_hashrate(g.eff_1h) + ", run " + format_hashrate(g.eff_total)
+                               : std::string());
+  c.line({{Tone::Dim, "  " + std::string(fee) + " · " + shares}});
 }
 
 }  // namespace xm
