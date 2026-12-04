@@ -39,7 +39,7 @@ struct SubsetTable {
   std::vector<int32_t> rank;
   int actives = 0;
   std::vector<Lanes> t;  // T0, T1[actives], T2[actives (actives - 1) / 2]
-  std::vector<uint8_t> l6;  // per sample kL6Row bytes: layer-6 errors (2), padding (2), inputs (32)
+  std::vector<uint8_t> l6;  // per sample kL6Row bytes (subset_l6_row): errors (2), padding (2), inputs + 8 (32)
   // Pairs left to the GPU (build_subset_table with host_pairs = false): t holds T0 and T1 only, and the GPU computes
   // T2 from the active samples' gradients (dense, entry-major) and their non-zero entries (CSR).
   bool gpu_pairs = false;
@@ -56,6 +56,13 @@ struct SubsetTable {
   size_t entries() const { return 1 + size_t(actives) + size_t(actives) * size_t(actives > 0 ? actives - 1 : 0) / 2; }
   Lanes lookup(std::initializer_list<int> ranks) const;
 };
+// A sample's layer-6 row for the GPU: errors as int8 in bytes 0-1, bytes 2-3 zero, inputs + 8 in bytes 4-35 (the
+// model clips layer-6 inputs and errors to -8..7, so a biased input is 0..15 and the kernel packs two per 16-bit
+// pair with one AND or byte permute).
+void subset_l6_row(const SampleParts& p, uint8_t row[kL6Row]);
+// The GPU's rank buffer: rank[n], then ceil(n / 32) words with bit i % 32 of word i / 32 set when sample i is active
+// (xm_neb_sub2 filters on the bitmask in LDS and reads rank[] only for active samples).
+std::vector<int32_t> subset_rank_upload(const std::vector<int32_t>& rank);
 // The conv + layer-5 entries of the active part, and per entry its digest constant and lane.
 constexpr int kSubsetEntries = 1360 + 24576;
 const std::vector<uint32_t>& subset_entry_constants();

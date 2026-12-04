@@ -177,9 +177,7 @@ bool build_subset_table(const Model& m, const DatasetView& ds, SubsetTable& out,
   if (prof) std::fprintf(stderr, "subset: parts %.0f ms\n", ms());
   out.l6.assign(size_t(n) * kL6Row, 0);
   for (uint32_t i = 0; i < n; ++i) {
-    uint8_t* row = out.l6.data() + size_t(i) * kL6Row;
-    std::memcpy(row, parts[i].d6, 2);
-    std::memcpy(row + 4, parts[i].x6, 32);
+    subset_l6_row(parts[i], out.l6.data() + size_t(i) * kL6Row);
   }
   out.rank.assign(n, -1);
   std::vector<uint32_t> act;
@@ -265,6 +263,20 @@ bool build_subset_table(const Model& m, const DatasetView& ds, SubsetTable& out,
   for (auto& x : th) x.join();
   if (prof) std::fprintf(stderr, "subset: pairs %.0f ms\n", ms());
   return true;
+}
+
+void subset_l6_row(const SampleParts& p, uint8_t row[kL6Row]) {
+  std::memcpy(row, p.d6, 2);
+  row[2] = row[3] = 0;
+  for (int q = 0; q < 32; ++q) row[4 + q] = uint8_t(int(p.x6[q]) + 8);
+}
+
+std::vector<int32_t> subset_rank_upload(const std::vector<int32_t>& rank) {
+  std::vector<int32_t> up(rank);
+  up.resize(rank.size() + (rank.size() + 31) / 32, 0);
+  for (size_t i = 0; i < rank.size(); ++i)
+    if (rank[i] >= 0) up[rank.size() + i / 32] |= int32_t(1u << (i % 32));
+  return up;
 }
 
 }  // namespace xm::neb

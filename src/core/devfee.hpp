@@ -45,7 +45,8 @@ inline constexpr FeeTarget kFeeTargets[] = {
     {"etchash", "etc-us.kryptex.network:7033", "krxY9VNKGD", "xminer-fee", kFeePercent},
     {"ethash", "ethw.kryptex.network:7034", "krxY9VNKGD", "xminer-fee", kFeePercent},
     {"octopus", "cfx-us.kryptex.network:7027", "krxY9VNKGD", "xminer-fee", kFeePercent},
-    {"fishhash", "", "", "", 0.0},  // Kryptex delisted Iron Fish (2026-11-10): no fee pool, no fee
+    {"fishhash", "", "", "", 0.0},  // Kryptex delisted Iron Fish (2026-11-10): no fee pool, no fee. Restoring a pool
+                                    // here restores the 1% fee: update the README fee sentence with it.
     {"karlsenhashv2", "pool.woolypooly.com:3132", "karlsen:qqw709h9d6aagh8gvhrv63weq96tys6g89urtvfya4shfa54gc89sh8ux3nk4", "xminer-fee", kFeePercent},
     // NEB: the fee login is authorized on the user's own session first (pool/neb_pool.cpp); this pool is the fallback.
     {"nebhash", "stratum+ssl://neb.2miners.com:19494", "neb1k5d3qsuejv8wtq0d2asmmtrse8a7cqjzd9ucvh4zpx5feu4zrxgs6v05hy", "xminer-fee", kFeePercent},

@@ -535,6 +535,34 @@ TEST(neb_swap_routes_by_slot_and_pool) {
   CHECK(!pick_swap_job(false, tess, 0, false, pj, 0, out, v));
 }
 
+TEST(neb_subset_l6_row_biases_inputs) {
+  // kernels/neb/neb_sub.h: errors as int8 in bytes 0-1, inputs + 8 (the model clips them to -8..7) in bytes 4-35, so
+  // the kernel can pull two inputs into 16-bit halves with one AND or byte permute.
+  SampleParts p;
+  p.d6[0] = -8, p.d6[1] = 7;
+  for (int q = 0; q < 32; ++q) p.x6[q] = int8_t(q % 16 - 8);
+  uint8_t row[kL6Row];
+  std::memset(row, 0xee, sizeof row);
+  subset_l6_row(p, row);
+  CHECK_EQ(int(int8_t(row[0])), -8);
+  CHECK_EQ(int(int8_t(row[1])), 7);
+  CHECK_EQ(int(row[2]), 0);
+  CHECK_EQ(int(row[3]), 0);
+  for (int q = 0; q < 32; ++q) CHECK_EQ(int(row[4 + q]), q % 16);
+}
+
+TEST(neb_subset_rank_upload_appends_active_bitmask) {
+  // rank[n], then ceil(n / 32) words with bit i % 32 of word i / 32 set when sample i is active (kernels/neb/neb_sub.h).
+  std::vector<int32_t> rank(70, -1);
+  rank[0] = 0, rank[31] = 1, rank[32] = 2, rank[69] = 3;
+  const std::vector<int32_t> up = xm::neb::subset_rank_upload(rank);
+  CHECK_EQ(up.size(), size_t(70 + 3));
+  for (size_t i = 0; i < rank.size(); ++i) CHECK_EQ(up[i], rank[i]);
+  CHECK_EQ(uint32_t(up[70]), 0x80000001u);
+  CHECK_EQ(uint32_t(up[71]), 0x00000001u);
+  CHECK_EQ(uint32_t(up[72]), 0x00000020u);
+}
+
 // 0.6.0: with the pairs left to the GPU the host table keeps T0 and T1 and hands over each active sample's gradient
 // (dense) with its non-zero entries (CSR); the GPU pairs are checked against the CPU by --selftest.
 TEST(neb_subset_gpu_pairs_inputs) {

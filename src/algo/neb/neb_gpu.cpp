@@ -409,7 +409,8 @@ bool Engine::set_table(const std::shared_ptr<const BuiltTable>& t, const Model& 
       p = dev_.alloc(bytes);
       return p && dev_.upload(p, src, bytes);
     };
-    if (!up(d_rank_, st.rank.data(), st.rank.size() * 4) || !up(d_l6_, st.l6.data(), st.l6.size())) {
+    const std::vector<int32_t> rk = subset_rank_upload(st.rank);
+    if (!up(d_rank_, rk.data(), rk.size() * 4) || !up(d_l6_, st.l6.data(), st.l6.size())) {
       err = "not enough GPU memory for the NEB subset table: " + dev_.last_error();
       return false;
     }

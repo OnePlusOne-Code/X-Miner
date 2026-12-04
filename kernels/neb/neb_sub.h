@@ -8,15 +8,30 @@
 // every evaluated attempt has the same chance as any other.
 //   rank[i]   sample i's rank among the active samples, or -1
 //   tab       8-word lane entries: T0, T1[rank], T2[r2 (r2 - 1) / 2 + r1] (r1 < r2), from tab + 8 (1 + actives)
-//   l6        per sample 36 bytes: layer-6 errors (2 int8), 2 bytes padding, inputs (32 int8)
-//             (packing two biased inputs per word was tried in 0.6.0: 3060 287 -> 196 MH/s, 9070 XT -4%; reverted)
+//   l6        per sample 36 bytes (src/algo/neb/subset.cpp subset_l6_row): layer-6 errors (2 int8), 2 bytes zero,
+//             inputs + 8 (32 bytes, 0..15: the model clips layer-6 inputs and errors to -8..7)
+//             (0.6.0 tried storing two biased inputs per word, 68-byte rows: 3060 287 -> 196 MH/s; reverted)
 
 // Adds the 64 layer-6 digest entries of 16 samples to d: G[o][q] = sum over the samples of error o x input q.
-// (Tried in 0.6.0 and reverted: dot4 over 4 samples after byte transposes, 3060 287 -> 144 MH/s, 9070 XT unchanged.)
+// Two inputs per multiply: x & 0x00ff00ff holds biased inputs 4w and 4w + 2 in 16-bit halves (byte permute 0x4341
+// gives 4w + 1 and 4w + 3), and e x (that pair) adds e x' to each half. |e x'| <= 120, so 16 samples stay within
+// +-1920 per half: the low half is the sign-extended low 16 bits, the high half (sum - low) >> 16. The bias comes
+// off at the end: G = sum e x' - 8 sum e. (dot4 over 4 samples after byte transposes was tried in 0.6.0: 3060
+// 287 -> 144 MH/s.)
+#ifndef NEB_L6_PAIR
+// Two layer-6 products per 32-bit multiply on NVIDIA (3060 TESS +3%); one per multiply on AMD (9070 XT TESS:
+// paired 1.07/1.05, unpaired 1.11/1.10 GH/s).
+#ifdef __CUDA_ARCH__
+#define NEB_L6_PAIR 1
+#else
+#define NEB_L6_PAIR 0
+#endif
+#endif
+#if !NEB_L6_PAIR
 __device__ __forceinline__ void neb_l6_lanes(const uint8_t* __restrict__ l6, const uint32_t ix[NEB_NB], uint32_t d[8]) {
-  int acc[64];
+  int g[2][32];
 #pragma unroll
-  for (int i = 0; i < 64; i++) acc[i] = 0;
+  for (int q = 0; q < 32; q++) g[0][q] = g[1][q] = 0;
 #pragma unroll 1
   for (int b = 0; b < NEB_NB; b++) {
     const uint32_t* s = (const uint32_t*)(l6 + 36u * ix[b]);
@@ -26,17 +41,64 @@ __device__ __forceinline__ void neb_l6_lanes(const uint8_t* __restrict__ l6, con
     for (int w = 0; w < 8; w++) {
       const uint32_t x = s[1 + w];
 #pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const int v = (int)(int8_t)(x >> (8 * i));
-        acc[4 * w + i] += e0 * v;
-        acc[32 + 4 * w + i] += e1 * v;
+      for (int j = 0; j < 4; j++) {
+        const int v = (int)((x >> (8 * j)) & 255u) - 8;
+        g[0][4 * w + j] += e0 * v;
+        g[1][4 * w + j] += e1 * v;
       }
     }
   }
   const uint32_t k6 = 7919u * 6u;
 #pragma unroll
-  for (int f = 0; f < 64; f++) d[f & 7] += (uint32_t)clipg(acc[f]) ^ ((uint32_t)f + k6);
+  for (int o = 0; o < 2; o++)
+#pragma unroll
+    for (int q = 0; q < 32; q++) {
+      const int f = 32 * o + q;
+      d[f & 7] += (uint32_t)clipg(g[o][q]) ^ ((uint32_t)f + k6);
+    }
 }
+#else
+__device__ __forceinline__ void neb_l6_lanes(const uint8_t* __restrict__ l6, const uint32_t ix[NEB_NB], uint32_t d[8]) {
+  int pa[2][8], pb[2][8];  // [error o][word w]: pairs (4w, 4w + 2) and (4w + 1, 4w + 3)
+#pragma unroll
+  for (int w = 0; w < 8; w++) pa[0][w] = pa[1][w] = pb[0][w] = pb[1][w] = 0;
+  int se0 = 0, se1 = 0;
+#pragma unroll 1
+  for (int b = 0; b < NEB_NB; b++) {
+    const uint32_t* s = (const uint32_t*)(l6 + 36u * ix[b]);
+    const uint32_t h = s[0];
+    const int e0 = (int)(int8_t)h, e1 = (int)(int8_t)(h >> 8);
+    se0 += e0;
+    se1 += e1;
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+      const uint32_t x = s[1 + w];
+      const int lo = (int)(x & 0x00ff00ffu), hi = (int)__byte_perm(x, 0u, 0x4341u);
+      pa[0][w] += e0 * lo;
+      pb[0][w] += e0 * hi;
+      pa[1][w] += e1 * lo;
+      pb[1][w] += e1 * hi;
+    }
+  }
+  const uint32_t k6 = 7919u * 6u;
+#pragma unroll
+  for (int o = 0; o < 2; o++) {
+    const int bias = 8 * (o ? se1 : se0);
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int p = j ? pb[o][w] : pa[o][w];
+        const int g_lo = (int)(int16_t)p, g_hi = (p - g_lo) >> 16;
+        const int q_lo = 4 * w + j, q_hi = q_lo + 2;  // input index of each half
+        const int f_lo = 32 * o + q_lo, f_hi = 32 * o + q_hi;
+        d[f_lo & 7] += (uint32_t)clipg(g_lo - bias) ^ ((uint32_t)f_lo + k6);
+        d[f_hi & 7] += (uint32_t)clipg(g_hi - bias) ^ ((uint32_t)f_hi + k6);
+      }
+    }
+  }
+}
+#endif
 
 extern "C" __global__ void __launch_bounds__(256) xm_neb_sub(NebArgs a, const int* __restrict__ rank,
                                                             const uint32_t* __restrict__ tab,
@@ -111,7 +173,12 @@ extern "C" __global__ void __launch_bounds__(256) xm_neb_sub(NebArgs a, const in
 // global atomic per block counts the evaluated attempts. Block b covers nonces [b * 256 R, (b + 1) * 256 R) of the
 // launch, clipped to count.
 #define NEB_SUB_R 8
+#ifndef NEB_SUB_Q
 #define NEB_SUB_Q 512  // ring capacity: < 256 left over after a heavy round, plus <= 256 from one filter round
+#endif
+#ifndef NEB_SUB_MASK
+#define NEB_SUB_MASK 1  // active-sample bitmask filter (0: rank[] lookup per sample, the 0.6.0 kernel)
+#endif
 
 struct NebCand {
   uint32_t key[8];
@@ -152,7 +219,10 @@ __device__ __forceinline__ void neb_sub_heavy(const NebArgs& a, const NebCand& c
   if (at < max_hits) hits[1 + at] = c.nonce;
 }
 
-extern "C" __global__ void __launch_bounds__(256) xm_neb_sub2(NebArgs a, const int* __restrict__ rank,
+#ifndef NEB_SUB2_MINB
+#define NEB_SUB2_MINB 1
+#endif
+extern "C" __global__ void __launch_bounds__(256, NEB_SUB2_MINB) xm_neb_sub2(NebArgs a, const int* __restrict__ rank,
                                                              const uint32_t* __restrict__ tab,
                                                              const uint8_t* __restrict__ l6, uint32_t actives,
                                                              uint32_t nonce_base, uint32_t* __restrict__ hits,
@@ -160,6 +230,14 @@ extern "C" __global__ void __launch_bounds__(256) xm_neb_sub2(NebArgs a, const i
                                                              uint32_t* __restrict__ evals) {
   __shared__ NebCand q[NEB_SUB_Q];
   __shared__ uint32_t q_tail;
+#if NEB_SUB_MASK
+  // Active-sample bitmask (after rank[n] in the same buffer): for n <= 16384 the filter tests the 16 samples of a
+  // nonce against LDS and reads rank[] only for the few active ones; larger models read rank[] for every sample.
+  __shared__ uint32_t act[512];
+  const bool use_mask = a.n <= 16384u;
+  if (use_mask)
+    for (uint32_t i = threadIdx.x; i < (a.n + 31u) / 32u; i += 256u) act[i] = (uint32_t)rank[a.n + i];
+#endif
   uint32_t head = 0;  // the same in every thread: advanced in lockstep after each heavy round
   if (threadIdx.x == 0) q_tail = 0;
   __syncthreads();
@@ -182,6 +260,18 @@ extern "C" __global__ void __launch_bounds__(256) xm_neb_sub2(NebArgs a, const i
         const uint32_t ix = (uint32_t)(((unsigned long long)u[b] * a.n) >> 32);
         if (b & 1) pk[b >> 1] |= ix << 16;
         else pk[b >> 1] = ix;
+#if NEB_SUB_MASK
+        if (use_mask ? ((act[ix >> 5] >> (ix & 31)) & 1u) : rank[ix] >= 0) {
+          if (k == 0) r0 = (int)ix;
+          else if (k == 1) r1 = (int)ix;
+          k++;
+        }
+      }
+      if (k == 2 && r0 == r1) k = 3;  // the same active sample twice: not covered
+      if (k <= 2) {
+        if (k >= 1) r0 = rank[r0];
+        if (k == 2) r1 = rank[r1];
+#else
         const int rr = rank[ix];
         if (rr >= 0) {
           if (k == 0) r0 = rr;
@@ -190,6 +280,7 @@ extern "C" __global__ void __launch_bounds__(256) xm_neb_sub2(NebArgs a, const i
         }
       }
       if (!(k > 2 || (k == 2 && r0 == r1))) {
+#endif
         uint32_t e = 0;
         if (k == 1) e = 1u + (uint32_t)r0;
         if (k == 2) {

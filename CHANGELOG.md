@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0b (2026-12-03)
+
+- NEB TESS blocks faster again. RTX 3060 at 100 W: 282 -> 357 MH/s. RX 9070 XT at 70%: 1.08 -> 1.11 GH/s.
+  - The nonce filter checks the 16 samples against a bitmask of the active samples in shared memory instead of
+    reading a rank table for each one: +22%.
+  - NVIDIA: the last layer sums two products per multiply. The model clips layer-6 inputs and errors to -8..7, so
+    two inputs fit in the halves of one register. AMD keeps one product per multiply, which is faster there.
+  - NVIDIA: the ChaCha8 rounds are unrolled by two instead of four.
+- README: no fee on FishHash (Iron Fish) while it has no fee pool.
+
 ## 0.6.0 (2026-12-02)
 
 - NEB TESS blocks about 20x faster:

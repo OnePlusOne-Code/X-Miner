@@ -1,8 +1,7 @@
 # X-Miner
 
 Open-source GPU miner by SerpentX Tech for AMD and NVIDIA GPUs. MIT licensed. 1% dev fee (time-sliced: about 60 s
-per 100 minutes of mining, shown in the console and API); none on BLAKE2b, FishHash (Iron Fish) and
-BeamHash III (Beam).
+per 100 minutes of mining, shown in the console and API); none on BLAKE2b, and none on FishHash (Iron Fish) while it has no fee pool.
 
 | Coin | `--algorithm` | Coin | `--algorithm` |
 |---|---|---|---|
@@ -209,7 +208,7 @@ RX 9070 XT at a -30% power limit (~237 W), RTX 3060 at its stock 170 W, X-Miner'
 | NexaPow (Nexa) | 64.7 MH/s @ 340 W | 33.3 MH/s @ 168 W | lolMiner: ~95 / ~50; a 1.6 / 5.9 GB table is built on the GPU at start |
 | BeamHash III (Beam) | 38.1 Sol/s @ 274 W | 20.7 Sol/s @ 99 W | 0.4.0; needs ~6 GB of GPU memory |
 | Cuckaroo29 (Tari) | 10.75 g/s @ ~300 W | 4.41 g/s @ 99 W | 0.4.0; lolMiner: ~14 / ~4-5 |
-| nebhash (NEB), Kepler / TESS slot | 50.3 / 1,140 MH/s @ ~320 W (46.9 / 1,040-1,090 @ 237 W) | 13.0 / 287 MH/s @ 99 W | 0.6.0 TESS: the subset method below (0.5.0c: 53.2 / 15.7); the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
+| nebhash (NEB), Kepler / TESS slot | 50.3 / 1,140 MH/s @ ~320 W (46.9 / 1,110 @ 237 W) | 13.0 / 357 MH/s @ 99 W | TESS: the subset method below (0.6.0b; 0.6.0: 1,040-1,090 @ 237 W / 287; 0.5.0c: 53.2 / 15.7); the official CUDA table kernel: 1.73 MH/s on an RTX 3060 |
 | BLAKE2b | 4.63 GH/s | 1.97 GH/s | |
 
 On other GPUs at stock clocks and power (HiveOS rigs; NVIDIA driver 550 / CUDA 12.4, so Parano1d uses its

@@ -39,6 +39,16 @@ __device__ __forceinline__ int dp4(int a, int b, int c) { return __dp4a(a, b, c)
 #endif
 
 #define NEB_NB 16
+#ifndef NEB_B3_UNROLL
+#define NEB_B3_UNROLL 7  // BLAKE3 rounds unrolled (rolled, 3060 TESS -7.5%)
+#endif
+#ifndef NEB_CC_UNROLL  // ChaCha8 double rounds unrolled (3060 TESS 4 -> 2: 344.4 -> 348.0 MH/s; 9070 XT: a tie, kept at 4)
+#if defined(__CUDA_ARCH__)
+#define NEB_CC_UNROLL 2
+#else
+#define NEB_CC_UNROLL 4
+#endif
+#endif
 #define NEB_CLIP 256
 #define WARPS 8  // attempts per block
 
@@ -75,7 +85,7 @@ __device__ void b3(const uint32_t cv[8], uint32_t m[16], uint32_t blen, uint32_t
   v[8] = kIV[0]; v[9] = kIV[1]; v[10] = kIV[2]; v[11] = kIV[3];
   v[12] = 0; v[13] = 0; v[14] = blen; v[15] = flags;
   const uint8_t perm[16] = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
-#pragma unroll
+#pragma unroll NEB_B3_UNROLL
   for (int r = 0; r < 7; r++) {
     G3(0, 4, 8, 12, m[0], m[1]) G3(1, 5, 9, 13, m[2], m[3]) G3(2, 6, 10, 14, m[4], m[5]) G3(3, 7, 11, 15, m[6], m[7])
     G3(0, 5, 10, 15, m[8], m[9]) G3(1, 6, 11, 12, m[10], m[11]) G3(2, 7, 8, 13, m[12], m[13]) G3(3, 4, 9, 14, m[14], m[15])
@@ -101,7 +111,7 @@ __device__ void chacha8(const uint32_t key[8], uint32_t out[16]) {
   for (int i = 0; i < 8; i++) s[4 + i] = key[i];
   s[12] = s[13] = s[14] = s[15] = 0;
   for (int i = 0; i < 16; i++) x[i] = s[i];
-#pragma unroll
+#pragma unroll NEB_CC_UNROLL
   for (int r = 0; r < 4; r++) {
     QR(0, 4, 8, 12) QR(1, 5, 9, 13) QR(2, 6, 10, 14) QR(3, 7, 11, 15)
     QR(0, 5, 10, 15) QR(1, 6, 11, 12) QR(2, 7, 8, 13) QR(3, 4, 9, 14)
