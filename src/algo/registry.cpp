@@ -47,6 +47,7 @@ const std::vector<AlgorithmInfo>& algorithms() {
       {"nebhash+pearlhash", "neb+pearl,nebpearl,neb-pearl", "NEB on TESS blocks + Pearl (PRL) on Kepler blocks", "neb",
        true},
       {"beamhash3", "beam,beamhashiii,beamhash-iii,beamv3,beam-iii", "Beam (BEAM)", "@rtc", true},
+      {"randomx", "rx/0,rx0,monero,xmr", "Monero (XMR)", "", true, /*cpu=*/true},
   };
   return list;
 }
@@ -62,7 +63,7 @@ const AlgorithmInfo* find_algorithm(const std::string& name) {
 }
 
 bool supports(const AlgorithmInfo& algo, const gpu::DeviceInfo& dev) {
-  if (!algo.implemented) return false;
+  if (!algo.implemented || algo.cpu) return false;
   // Run-time compiled (ProgPoW family): any RDNA4 / RTX 30+ GPU whose runtime compiler is installed.
   if (std::string(algo.kernel) == "@rtc")
     return !gpu::rtc_library(dev.vendor).empty() &&

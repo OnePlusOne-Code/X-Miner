@@ -1,5 +1,7 @@
 #include "core/config.hpp"
 
+#include "cpu/threads.hpp"
+
 #include <cstdlib>
 #include <sstream>
 
@@ -146,6 +148,29 @@ std::optional<std::string> parse_args(int argc, char** argv, Config& c) {
     else if (a == "--benchmark") { c.benchmark = true; }
     else if (a == "--selftest") { c.selftest = true; }
     else if (a == "--ui-demo") { c.ui_demo = true; }
+    else if (a == "--disable-cpu") { c.disable_cpu = true; }
+    else if (a == "--disable-gpu") { c.disable_gpu = true; }
+    else if (a == "--cpu-threads") {
+      long n = 0;
+      if (!(v = value()) || !parse_int(*v, 1, 1024, n)) return a + " needs a thread count (1-1024)";
+      c.cpu_threads = static_cast<int>(n);
+      c.cpu_opts_given = true;
+    } else if (a == "--cpu-affinity") {
+      std::optional<std::vector<int>> ids;
+      if (!(v = value()) || !(ids = cpu::parse_affinity(*v)))
+        return a + " needs logical CPUs like 0,2,4-7 or a hex mask like 0xF0";
+      c.cpu_affinity = *ids;
+      c.cpu_opts_given = true;
+    } else if (a == "--cpu-priority") {
+      long n = 0;
+      if (!(v = value()) || !parse_int(*v, 0, 5, n)) return a + " needs 0 (idle) to 5 (normal)";
+      c.cpu_priority = static_cast<int>(n);
+      c.cpu_opts_given = true;
+    } else if (a == "--cpu-huge-pages") {
+      if (!(v = value()) || (*v != "on" && *v != "off")) return a + " needs on or off";
+      c.cpu_huge_pages = *v == "on";
+      c.cpu_opts_given = true;
+    }
     else if (a == "--share-dump") {
       if (!(v = value())) return a + " needs a folder";
       c.share_dump = *v;
@@ -273,6 +298,15 @@ std::string usage() {
        "  --gpu-off-temperature <C>  pause a GPU when it reaches C degrees ...\n"
        "  --gpu-resume-temperature <C>  ... and resume at or below C (default: off temperature - 10)\n"
        "  --gpu-tune-info           show tunable ranges and current values for each GPU, then exit\n\n"
+       "CPU (CPU algorithms: randomx)\n"
+       "  --cpu-threads <n>          mining threads (default: one per 2 MiB of L3 cache, at most one per\n"
+       "                             logical CPU)\n"
+       "  --cpu-affinity <list|mask> pin threads to these logical CPUs, e.g. 0,2,4-7 or 0xF0 (default: one\n"
+       "                             thread per core first, then the second thread of each core)\n"
+       "  --cpu-priority <0-5>       thread priority, 0 = idle (default) ... 5 = normal\n"
+       "  --cpu-huge-pages <on|off>  large pages for the 2 GB RandomX dataset (default on, when the OS allows)\n"
+       "  --disable-cpu              never mine on the CPU\n"
+       "  --disable-gpu              never mine on the GPUs\n\n"
        "Monitoring\n"
        "  --api-port <port>          HTTP API and web dashboard port (default 21550)\n"
        "  --api-host <ip>            bind address (default 127.0.0.1; 0.0.0.0 for LAN access)\n"

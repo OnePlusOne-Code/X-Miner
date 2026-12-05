@@ -1,8 +1,11 @@
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "algo/registry.hpp"
 #include "core/config.hpp"
 #include "core/devfee.hpp"
+#include "core/run_plan.hpp"
 #include "core/stats.hpp"
 #include "gpu/kernels.hpp"
 #include "test.hpp"
@@ -241,4 +244,113 @@ TEST(amd_chips_without_own_code_object_use_the_family_generic_one) {
     CHECK(a != nullptr);
     if (a) CHECK(supports(*a, apu));
   }
+}
+// 0.6.0c CPU mining: run-mode rules (src/core/run_plan.hpp) and the --cpu-* / --disable-* flags.
+namespace {
+RunPlan plan_of(std::vector<const char*> args) {
+  args.insert(args.begin(), "x-miner");
+  Config c;
+  auto e = parse_args(static_cast<int>(args.size()), const_cast<char**>(args.data()), c);
+  CHECK(!e);
+  const AlgorithmInfo* a = find_algorithm(c.algorithm);
+  CHECK(a != nullptr);
+  return a ? plan_run(c, *a) : RunPlan{};
+}
+std::optional<std::string> parse_of(std::vector<const char*> args, Config& c) {
+  args.insert(args.begin(), "x-miner");
+  return parse_args(static_cast<int>(args.size()), const_cast<char**>(args.data()), c);
+}
+}  // namespace
+
+TEST(plan_run_cpu_algorithm_is_cpu_only) {
+  auto p = plan_of({"-a", "randomx"});
+  CHECK(p.cpu && !p.gpu && p.error.empty());
+}
+TEST(plan_run_alias_rx0) {
+  CHECK(find_algorithm("rx/0") && std::string(find_algorithm("rx/0")->name) == "randomx");
+  CHECK(find_algorithm("monero") && find_algorithm("monero")->cpu);
+}
+TEST(plan_run_gpu_algorithm_unchanged) {
+  auto p = plan_of({"-a", "pearlhash"});
+  CHECK(p.gpu && !p.cpu && p.warnings.empty() && p.error.empty());
+}
+TEST(plan_run_disable_cpu_on_cpu_algo) {
+  CHECK_EQ(plan_of({"-a", "randomx", "--disable-cpu"}).error,
+           std::string("randomx is a CPU algorithm and --disable-cpu is set: nothing to mine"));
+}
+TEST(plan_run_disable_gpu_on_gpu_algo) {
+  CHECK_EQ(plan_of({"-a", "pearlhash", "--disable-gpu"}).error,
+           std::string("pearlhash is a GPU algorithm and --disable-gpu is set: nothing to mine"));
+}
+TEST(plan_run_cpu_flags_ignored_warning) {
+  auto p = plan_of({"-a", "pearlhash", "--cpu-threads", "4"});
+  CHECK(p.gpu && !p.cpu);
+  CHECK_EQ(p.warnings.size(), size_t(1));
+  if (!p.warnings.empty())
+    CHECK_EQ(p.warnings[0],
+             std::string("--cpu-* options are only used with a CPU algorithm (-a randomx); ignored for pearlhash"));
+}
+TEST(cpu_flag_parsing) {
+  Config c;
+  CHECK(!parse_of({"-a", "randomx", "--cpu-threads", "6", "--cpu-priority", "3", "--cpu-affinity", "0-3",
+                   "--cpu-huge-pages", "off"},
+                  c));
+  CHECK_EQ(c.cpu_threads, 6);
+  CHECK_EQ(c.cpu_priority, 3);
+  CHECK(c.cpu_affinity == std::vector<int>({0, 1, 2, 3}));
+  CHECK(!c.cpu_huge_pages);
+  CHECK(c.cpu_opts_given);
+  Config d;
+  CHECK(!parse_of({"-a", "randomx"}, d));
+  CHECK_EQ(d.cpu_threads, 0);
+  CHECK_EQ(d.cpu_priority, 0);
+  CHECK(d.cpu_huge_pages && !d.cpu_opts_given && !d.disable_cpu && !d.disable_gpu);
+}
+TEST(cpu_flag_bad_values) {
+  Config a, b, c, d;
+  CHECK(parse_of({"--cpu-priority", "9"}, a).has_value());
+  CHECK(parse_of({"--cpu-threads", "0"}, b).has_value());
+  CHECK(parse_of({"--cpu-affinity", "3-1"}, c).has_value());
+  CHECK(parse_of({"--cpu-huge-pages", "maybe"}, d).has_value());
+}
+
+// 0.6.0c: the CPU row is marked in the API, the randomx fee row, per-thread nonce slices, CPU routing.
+#include "core/report.hpp"
+#include "cpu/threads.hpp"
+
+TEST(report_device_type) {
+  Stats s(2);
+  s.set_name(0, "RTX 3060", 3);
+  s.set_name(1, "AMD Ryzen 7 9800X3D");
+  s.set_type(1, "cpu");
+  auto j = build_summary(s.snapshot(), RunState{});
+  CHECK_EQ(j["x"]["devices"][0]["type"].get<std::string>(), std::string("gpu"));
+  CHECK_EQ(j["x"]["devices"][1]["type"].get<std::string>(), std::string("cpu"));
+}
+TEST(fee_target_randomx) {
+  auto* t = fee_target("randomx");
+  CHECK(t != nullptr);
+  if (!t) return;
+  CHECK_EQ(std::string(t->pool), std::string("xmr-us.kryptex.network:7029"));
+  CHECK_EQ(std::string(t->wallet), std::string("krxY9VNKGD"));
+  CHECK_EQ(t->percent, 1.0);
+}
+TEST(cpu_nonce_slices) {
+  CHECK_EQ(cpu::nonce_start(0, 4), 0u);
+  CHECK_EQ(cpu::nonce_start(1, 4), 0x40000000u);
+  CHECK_EQ(cpu::nonce_start(3, 4), 0xC0000000u);
+  CHECK_EQ(cpu::nonce_start(0, 1), 0u);
+  CHECK_EQ(cpu::nonce_slice(4), 0x40000000ull);
+  CHECK_EQ(cpu::nonce_slice(1), 0x100000000ull);
+}
+TEST(cpu_mode_needs_no_gpu) {
+  // Decided from Config + AlgorithmInfo only: main calls this before gpu::all_devices().
+  Config c;
+  c.algorithm = "rx/0";
+  CHECK(route_for(c, *find_algorithm(c.algorithm)) == Route::Cpu);
+  c.algorithm = "pearlhash";
+  CHECK(route_for(c, *find_algorithm(c.algorithm)) == Route::Gpu);
+  c.algorithm = "randomx";
+  c.disable_cpu = true;
+  CHECK(route_for(c, *find_algorithm(c.algorithm)) == Route::Error);
 }

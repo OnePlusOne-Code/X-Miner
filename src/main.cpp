@@ -34,11 +34,15 @@
 #include "gpu/gpu.hpp"
 #include "gpu/kernels.hpp"
 #include "gpu/sensors.hpp"
+#include "algo/cpu/randomx/bench.hpp"
+#include "core/run_plan.hpp"
+#include "cpu/cpuinfo.hpp"
 
 using namespace xm;
 
 namespace xm {
 int run_pearl(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs);
+int run_randomx(const Config& cfg);
 int run_noid(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs);
 int run_tape(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs);
 int run_blake2b(const Config& cfg, const std::vector<gpu::DeviceInfo>& devs);
@@ -162,12 +166,20 @@ int list_algorithms() {
   auto& c = Console::get();
   print_section("ALGORITHMS");
   for (const auto& a : algorithms()) {
+    if (a.cpu) continue;
     std::string archs;
     for (const auto& s : gpu::kernel_archs(a.kernel)) archs += (archs.empty() ? "" : " ") + s;
     if (std::string(a.kernel) == "@rtc") archs = "compiled at run time (NVRTC / hipRTC) for AMD RDNA1-4 and NVIDIA GTX 10 and newer";
     c.line({{Tone::Radar, "  " + std::string(a.name)},
             {Tone::Dim, "  " + std::string(a.coin) + "  "},
             {a.implemented ? Tone::Ok : Tone::Gold, a.implemented ? "ready: " + archs : "in development"}});
+  }
+  print_section("CPU ALGORITHMS");
+  for (const auto& a : algorithms()) {
+    if (!a.cpu) continue;
+    c.line({{Tone::Radar, "  " + std::string(a.name)},
+            {Tone::Dim, "  " + std::string(a.coin) + "  "},
+            {Tone::Ok, "ready: x86-64 CPUs (aliases " + std::string(a.aliases) + ")"}});
   }
   return 0;
 }
@@ -244,6 +256,27 @@ BOOL WINAPI on_console_event(DWORD type) {
   return FALSE;  // let the default handling (and Ctrl+C's signal path) continue
 }
 #endif
+
+// Ctrl+C / SIGTERM / closing the window set the stop flag; a stop that hangs for 20 s exits through the quick-exit
+// handler (the GPU path registers one that restores GPU tuning). Used by the GPU and CPU paths alike.
+void install_stop_handlers() {
+  for (int sig : {SIGINT, SIGTERM,
+#ifdef _WIN32
+                  SIGBREAK})
+#else
+                  SIGHUP})
+#endif
+    if (std::signal(sig, [](int) { stop_flag() = true; }) == SIG_IGN) std::signal(sig, SIG_IGN);  // keep nohup's
+#ifdef _WIN32
+  SetConsoleCtrlHandler(on_console_event, TRUE);  // after std::signal so it runs before the C runtime's handler
+#endif
+  std::thread([] {  // a stop that hangs (a GPU that never returns): restore through the quick-exit handler
+    while (!stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::this_thread::sleep_for(std::chrono::seconds(20));
+    error("STOP", "still running 20 s after the stop request; exiting");
+    std::quick_exit(130);
+  }).detach();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -273,6 +306,18 @@ int main(int argc, char** argv) {
   if (!cfg.pearl_share_test.empty()) return pearl::share_test(cfg.pearl_share_test);
   if (cfg.selftest) {
     if (!st_child) print_section("SELF TEST");
+    int cpu_failed = 0;
+    if (!st_child && !cfg.disable_cpu) {
+      std::string detail;
+      const bool ok = rx::selftest(detail);
+      cpu_failed = !ok;
+      Console::get().line({{Tone::Radar, "  [CPU   ] "},
+                           {Tone::Plain, cpu::info().brand + "  "},
+                           {Tone::Dim, "randomx  "},
+                           {ok ? Tone::Ok : Tone::Red, ok ? "PASS  " : "FAIL  "},
+                           {Tone::Dim, detail}});
+    }
+    if (cfg.disable_gpu) return cpu_failed;
     const auto all = gpu::all_devices();
     std::vector<gpu::DeviceInfo> devs;
     std::vector<size_t> ids;  // --list-devices numbers
@@ -283,6 +328,10 @@ int main(int argc, char** argv) {
         ids.push_back(i);
       }
     if (devs.empty()) {
+      if (!st_child && !cfg.disable_cpu) {  // a CPU-only machine: the CPU check decides
+        warn("GPU", "no supported GPU found");
+        return cpu_failed;
+      }
       error("GPU", "no supported GPU found");
       return 1;
     }
@@ -340,10 +389,10 @@ int main(int argc, char** argv) {
         if (WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) > 1)) error("GPU", crashed);
 #endif
       }
-      return failed ? 1 : 0;
+      return failed || cpu_failed ? 1 : 0;
     }
     int failed = run_selftest(devs, ids);
-    return failed ? 1 : 0;
+    return failed || cpu_failed ? 1 : 0;
   }
 
   if (cfg.tune_info) {  // read-only: what each GPU lets X-Miner tune
@@ -364,6 +413,22 @@ int main(int argc, char** argv) {
   }
   if ((!cfg.pools2.empty() || !cfg.wallet2.empty()) && std::string(algo->name) != "nebhash+pearlhash")
     warn("POOL", "--pool2 / --wallet2 are only used by -a nebhash+pearlhash; ignored for " + std::string(algo->name));
+  // CPU algorithms branch off here, before any GPU runtime is loaded (CPU-only machines have none).
+  const RunPlan plan = plan_run(cfg, *algo);
+  for (const auto& w : plan.warnings) warn("CPU", w);
+  if (!plan.error.empty()) {
+    error("ALGO", plan.error);
+    return 2;
+  }
+  if (plan.cpu) {
+    install_stop_handlers();
+    if (cfg.benchmark) {
+      print_section("BENCHMARK");
+      return rx::benchmark(cfg);
+    }
+    print_section("MISSION START");
+    return run_randomx(cfg);
+  }
   auto all = gpu::all_devices();
   std::vector<gpu::DeviceInfo> devs;
   for (size_t i = 0; i < all.size(); ++i)
@@ -378,22 +443,7 @@ int main(int argc, char** argv) {
   std::at_quick_exit([] {  // watchdog exit with a hung GPU: still put clocks and power back
     if (auto* t = g_tuner.load()) t->restore(/*wait=*/false);
   });
-  for (int sig : {SIGINT, SIGTERM,
-#ifdef _WIN32
-                  SIGBREAK})
-#else
-                  SIGHUP})
-#endif
-    if (std::signal(sig, [](int) { stop_flag() = true; }) == SIG_IGN) std::signal(sig, SIG_IGN);  // keep nohup's
-#ifdef _WIN32
-  SetConsoleCtrlHandler(on_console_event, TRUE);  // after std::signal so it runs before the C runtime's handler
-#endif
-  std::thread([] {  // a stop that hangs (a GPU that never returns): restore through the quick-exit handler
-    while (!stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    std::this_thread::sleep_for(std::chrono::seconds(20));
-    error("STOP", "still running 20 s after the stop request; exiting");
-    std::quick_exit(130);
-  }).detach();
+  install_stop_handlers();
   for (size_t i = 0; i < devs.size(); ++i) tuner.apply(i, cfg.tune_for(i));
   struct Restore {
     gpu::Tuner& t;

@@ -18,6 +18,7 @@ struct DeviceSnapshot {
   int group = 0;  // the algorithm (swap modes); totals are kept per group
   int bus = -1;  // PCI bus (-1 = unknown)
   std::string name;
+  std::string type = "gpu";  // "gpu" or "cpu"
   double hr_now = 0, hr_1m = 0, hr_15m = 0, hr_1h = 0;  // hashes per second
   uint64_t accepted = 0, rejected = 0, stale = 0;
   double power_w = -1, temp_c = -1, fan_pct = -1, core_mhz = -1;  // -1 = unknown
@@ -50,6 +51,7 @@ class Stats {
 
   void set_name(int dev, std::string name, int bus = -1);
   // Swap modes: row dev belongs to algorithm `group` (named `group_name`) and shows GPU index `unit`.
+  void set_type(int dev, std::string type);  // "gpu" (default) or "cpu"
   void set_group(int dev, int group, const std::string& group_name, int unit);
   // Report that `hashes` hashes were completed on device `dev` during the last `seconds` of work.
   void add_hashes(int dev, double hashes, double seconds);
@@ -66,6 +68,7 @@ class Stats {
   };
   struct Dev {
     std::string name;
+    std::string type = "gpu";
     int bus = -1;
     std::deque<Sample> samples;  // up to 1 hour
     uint64_t accepted = 0, rejected = 0, stale = 0;

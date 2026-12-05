@@ -1,6 +1,6 @@
 # X-Miner
 
-Open-source GPU miner by SerpentX Tech for AMD and NVIDIA GPUs. MIT licensed. 1% dev fee (time-sliced: about 60 s
+Open-source miner by SerpentX Tech for AMD and NVIDIA GPUs, and for CPUs (RandomX). MIT licensed. 1% dev fee (time-sliced: about 60 s
 per 100 minutes of mining, shown in the console and API); none on BLAKE2b, and none on FishHash (Iron Fish) while it has no fee pool.
 
 | Coin | `--algorithm` | Coin | `--algorithm` |
@@ -18,6 +18,7 @@ per 100 minutes of mining, shown in the console and API); none on BLAKE2b, and n
 | Evrmore (EVR) | `evrprogpow` | Meowcoin (MEWC) | `meowpow` |
 | Tari (XTM, Cuckaroo29) | `cuckaroo29` | Beam (BEAM) | `beamhash3` |
 | Neural Engine Byte (NEB) | `nebhash` | NEB + Pearl swap (one GPU) | `nebhash+pearlhash` |
+| Monero (XMR), on the CPU | `randomx` | | |
 
 Every algorithm is checked against its coin's published test vectors where they exist (ProgPowZ, Octopus and BeamHash III
 have none: GPU against the CPU reference), by a GPU-against-CPU `--selftest`, and with shares accepted on a live pool from
@@ -53,6 +54,7 @@ both an RX 9070 XT and an RTX 3060.
    - `start-xelis-kryptex.bat` / `.sh`: Xelis on Kryptex (your Kryptex `krx...` username)
    - `start-qubitcoin-luckypool.bat` / `.sh`: Qubitcoin on LuckyPool (your Qubitcoin address)
    - `start-blake2b-alphapool.bat` / `.sh`: Bitcoin Knots BLAKE2b (RDTS) on AlphaPool (your RDTS address)
+   - `start-monero-kryptex.bat` / `.sh`: Monero on the CPU, on Kryptex (your Kryptex `krx...` username); runs next to a GPU launcher
 3. Run it. The launcher restarts the miner if it ever exits.
 
 The web dashboard is at <http://127.0.0.1:21550/> while the miner runs (`--api-host 0.0.0.0` for LAN access).
@@ -89,6 +91,7 @@ x-miner --algorithm nebhash --pool stratum+ssl://neb.2miners.com:19494 --wallet 
 x-miner --algorithm nebhash+pearlhash --pool neb.rabidmining.com:3470 --wallet NEB_ADDRESS --pool2 prl.kryptex.network:7048 --wallet2 krxXXXXXXX --worker rig1
 x-miner --algorithm qhash --pool qtc-us-east.lproute.com:8610 --wallet QTC_ADDRESS --worker rig1
 x-miner --algorithm blake2b --pool us1.alphapool.tech:5555 --wallet ADDRESS --worker rig1
+x-miner --algorithm randomx --pool xmr-us.kryptex.network:7029 --wallet krxXXXXXXX --worker rig1 --api-port 21551
 ```
 
 The ProgPoW coins (Ravencoin, Firo, Epic Cash, Zano) compile each new random program on the GPU's own compiler at run
@@ -100,6 +103,42 @@ needed (late 2026): Conflux about 10 GB (8.8 GB DAG), Ergo about 8 GB (a 7.6 GB 
 s), Firo about 7 GB, Ravencoin about 6.5 GB, Iron Fish and Karlsen about 5 GB (one fixed 4.5 GB dataset), Ethereum
 Classic about 5 GB, Epic Cash and Zano about 2.5 GB. XelisHashV3 gives every hash in flight its own 544 KB scratchpad
 and sizes the batch to the GPU (RX 9070 XT 4,096 hashes = 2.2 GB; RTX 3060 ~17,700 = 9.6 GB).
+
+## CPU mining (RandomX)
+
+`--algorithm randomx` (also `rx/0`, `monero`) mines Monero on the CPU with the reference RandomX library (tevador,
+v2.0.1, BSD-3) and a shared 2 GB dataset. No GPU runtime is loaded, so it also runs on machines without a GPU. To
+mine a GPU coin and Monero at the same time, run two X-Miner instances (the Monero launcher uses API port 21551 so
+both dashboards work).
+
+| Option | Default | |
+|---|---|---|
+| `--cpu-threads <n>` | one per 2 MiB of L3, at most one per logical CPU | 9800X3D: 16, 5900X: 24 |
+| `--cpu-affinity <list\|mask>` | first thread of every core, then the second | e.g. `0-7` or `0xFF` |
+| `--cpu-priority <0-5>` | 0 (idle) | 5 (normal) is about 5% faster on a dedicated miner |
+| `--cpu-huge-pages <on\|off>` | on | large pages for the dataset and scratchpads, when the OS allows them |
+| `--disable-cpu` / `--disable-gpu` | | refuse to mine on that side; an algorithm that needs it then exits with an error |
+
+Large pages (faster) are used only when the OS already allows them; X-Miner never changes system
+settings. Windows: Local Security Policy > Local Policies > User Rights Assignment > Lock pages in memory: add your
+account, then sign out and in. Linux: `sudo sysctl -w vm.nr_hugepages=1200` (1168 for the dataset and cache plus
+one per thread; HiveOS: the miner reserves them itself when at least 4 GB of RAM stays free). When the seed changes (every 2048 Monero blocks, about 2.8 days) mining pauses
+for the 1-3 s the new dataset takes.
+
+Speed (2026-12-04, `--benchmark --cpu-priority 5`, same threads and large-page state as XMRig 6.27.0
+`--bench=1M` without its MSR mod):
+
+| CPU | X-Miner | XMRig 6.27.0 | |
+|---|---|---|---|
+| Ryzen 7 9800X3D, Windows, large pages, 16 threads | 11.81 kH/s | 12.15 kH/s | -2.8% |
+| Ryzen 7 9800X3D, Windows, large pages, 8 threads (one per core) | 7.11 kH/s | 7.11 kH/s | 0.0% |
+| Ryzen 9 5900X, Windows, large pages | 10.67 kH/s | 11.06 kH/s | -3.5% |
+| Ryzen 9 5900X, WSL2 Linux, normal pages | 6.45 kH/s | 6.72 kH/s | -4.0% |
+
+On Zen 5 CPUs with AVX-512 (Ryzen 9000), X-Miner compiles each RandomX program four times, once per floating-point
+rounding mode, and switches copies instead of rewriting the rounding mode (that write costs about 40 cycles on Zen 5):
++4% at one thread per core, +1% with SMT. Other CPUs run the reference RandomX code unchanged. Runs on a desktop vary
+by 1-3%, so the X-Miner and XMRig runs alternate.
 
 ## GPU tuning
 
@@ -310,6 +349,9 @@ Pool certificates are not verified, as with other miners (pools use self-signed 
 - BLAKE2b (Bitcoin Knots RDTS chain): the DATUM gateway's Sia-style stratum, solo through your own DATUM gateway
   or on AlphaPool (`us1.alphapool.tech:5555`). Pool difficulties are sized for Sia-class ASICs, so GPU mining here
   is a lottery.
+
+- Monero (RandomX, CPU): XMRig-style pools, e.g. Kryptex (`xmr-us.kryptex.network:7029`,
+  `xmr.kryptex.network:7029`; your Kryptex `krx...` username).
 
 ## Antivirus warnings
 

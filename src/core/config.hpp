@@ -40,6 +40,13 @@ struct Config {
   std::vector<std::string> fan;                // fixed fan speed, %
   std::vector<std::string> voffset;            // core voltage offset, mV (AMD)
   std::vector<std::string> off_temp, resume_temp;  // pause a GPU at off_temp (C), resume at resume_temp
+  // CPU mining (CPU algorithms such as randomx). --disable-cpu / --disable-gpu say which side may mine.
+  bool disable_cpu = false, disable_gpu = false;
+  int cpu_threads = 0;                // 0 = auto (RandomX: one thread per 2 MiB of L3)
+  std::vector<int> cpu_affinity;      // logical CPUs the threads are pinned to, in order (empty = core-first spread)
+  int cpu_priority = 0;               // 0 = idle ... 5 = normal
+  bool cpu_huge_pages = true;         // large pages for the RandomX dataset when the OS allows them
+  bool cpu_opts_given = false;        // any --cpu-* flag was on the command line
   bool list_devices = false;
   bool tune_info = false;             // --gpu-tune-info: show tunable ranges and current values, then exit
   bool list_algorithms = false;

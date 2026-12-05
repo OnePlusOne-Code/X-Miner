@@ -18,6 +18,7 @@ nlohmann::json build_summary(const Snapshot& s, const RunState& r) {
                        {"group", d.group},
                        {"bus", d.bus},
                        {"name", d.name},
+                       {"type", d.type},
                        {"hr", d.hr_now},
                        {"hr_1m", d.hr_1m},
                        {"power", d.power_w},
@@ -108,7 +109,7 @@ void print_stats_table(const Snapshot& s, const RunState& r) {
     std::string eff = d.power_w > 0 ? format_hashrate(d.hr_now / d.power_w) : "-";
     if (eff != "-") eff.replace(eff.size() - 2, 2, "/W");
     c.line({{Tone::Hud, "  │ "},
-            {Tone::Radar, pad(std::to_string(d.unit), 6, true) + " "},
+            {Tone::Radar, pad(d.type == "cpu" ? std::string("CPU") : std::to_string(d.unit), 6, true) + " "},
             {Tone::Hud, "│ "},
             {Tone::Plain, pad(d.name.substr(0, 24), 24) + " "},
             {Tone::Hud, "│ "},

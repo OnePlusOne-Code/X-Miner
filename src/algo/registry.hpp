@@ -15,6 +15,7 @@ struct AlgorithmInfo {
   const char* kernel;       // kernel blob name: kernels/<kernel>/ -> kernels/prebuilt/<kernel>_<arch>.*, or "@rtc"
                             // for kernels generated and compiled at run time
   bool implemented;         // false until the CPU reference and at least one GPU kernel pass known-answer tests
+  bool cpu = false;         // mined on the CPU (no GPU kernel; see src/core/run_plan.hpp)
 };
 
 const std::vector<AlgorithmInfo>& algorithms();

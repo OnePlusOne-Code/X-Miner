@@ -20,6 +20,11 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# RandomX (tevador, BSD-3) for the CPU algorithm randomx. Built with its own flags: our warning and
+# language options are stripped from its target (they also reach its MASM file on Windows).
+add_subdirectory(third_party/randomx EXCLUDE_FROM_ALL)
+set_target_properties(randomx PROPERTIES COMPILE_OPTIONS "")
+
 # Embed the web dashboard and logo into the executable.
 set(XM_GEN ${CMAKE_BINARY_DIR}/generated)
 function(xm_embed in name)
@@ -45,6 +50,13 @@ add_library(xm_core STATIC
   ${XM_GEN}/kernel_table.cpp
   src/gpu/kernels.cpp
   src/algo/selftest.cpp
+  src/cpu/cpuinfo.cpp
+  src/cpu/threads.cpp
+  src/core/run_plan.cpp
+  src/cpu/large_pages.cpp
+  src/algo/cpu/randomx/rx_engine.cpp
+  src/algo/cpu/randomx/bench.cpp
+  src/mining/randomx_run.cpp
   src/net/tcp.cpp
   src/net/tls.cpp
   src/core/gzip.cpp
@@ -133,6 +145,7 @@ add_library(xm_core STATIC
   src/mining/kawpow_run.cpp
   src/gpu/rtc.cpp
   src/pool/quantus_pool.cpp
+  src/pool/monero_pool.cpp
   src/mining/quantus_run.cpp
   src/api/api.cpp
   src/core/console.cpp
@@ -148,7 +161,7 @@ add_library(xm_core STATIC
   src/gpu/tuning.cpp
 )
 target_include_directories(xm_core PUBLIC src third_party ${XM_GEN} kernels)
-target_link_libraries(xm_core PUBLIC Threads::Threads)
+target_link_libraries(xm_core PUBLIC Threads::Threads randomx)
 if(WIN32)
   target_link_libraries(xm_core PUBLIC ws2_32 secur32)
 else()
@@ -159,7 +172,7 @@ add_executable(x-miner src/main.cpp)
 target_link_libraries(x-miner PRIVATE xm_core)
 
 enable_testing()
-add_executable(xm_tests tests/test_main.cpp tests/test_core.cpp tests/test_blake3.cpp tests/test_pearl.cpp tests/test_noid.cpp tests/test_blake2b.cpp tests/test_quantus.cpp tests/test_kawpow.cpp tests/test_etchash.cpp tests/test_autolykos.cpp tests/test_octopus.cpp tests/test_fishhash.cpp tests/test_pools.cpp tests/test_xelis.cpp tests/test_qhash.cpp tests/test_nexa.cpp tests/test_c29.cpp tests/test_beam.cpp tests/test_neb.cpp)
+add_executable(xm_tests tests/test_main.cpp tests/test_core.cpp tests/test_blake3.cpp tests/test_pearl.cpp tests/test_noid.cpp tests/test_blake2b.cpp tests/test_quantus.cpp tests/test_kawpow.cpp tests/test_etchash.cpp tests/test_autolykos.cpp tests/test_octopus.cpp tests/test_fishhash.cpp tests/test_pools.cpp tests/test_xelis.cpp tests/test_qhash.cpp tests/test_nexa.cpp tests/test_c29.cpp tests/test_beam.cpp tests/test_neb.cpp tests/test_randomx.cpp tests/test_cpu.cpp)
 target_compile_definitions(xm_tests PRIVATE XM_TEST_VECTORS="${CMAKE_SOURCE_DIR}/tests/vectors")
 target_link_libraries(xm_tests PRIVATE xm_core)
 add_test(NAME unit COMMAND xm_tests)

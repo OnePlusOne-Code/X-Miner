@@ -372,3 +372,211 @@ TEST(neb_pool_same_weights_in_both_slots) {
   CHECK(h.pool.job(j, v));
   CHECK_EQ(j.slot, 1);
 }
+
+// 0.6.0c Monero (RandomX) pools: XMRig-style JSON-RPC. Targets, job fields, login / submit lines, results.
+#include <array>
+#include <vector>
+
+#include "pool/monero_pool.hpp"
+
+namespace {
+const std::string kSeed64 = "8b8d1f6b5c2d4a3e9f0718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d";
+std::string rx_job_json(const std::string& id, const std::string& extra = "") {
+  return R"({"blob":")" + std::string(152, '1') + R"(","job_id":")" + id +
+         R"(","target":"f3220000","seed_hash":")" + kSeed64 + R"(","height":3300000)" + extra + "}";
+}
+bool has(const std::string& s, const std::string& sub) { return s.find(sub) != std::string::npos; }
+struct RxResults {
+  bool ok = false;
+  std::string err, job;
+  int tag = -1, calls = 0;
+  double work = 0;
+};
+MoneroPool make_rx_pool(RxResults& r) {
+  return MoneroPool({PoolEndpoint{"pool.invalid", 1, false}}, "W.rig", "x",
+                    [&r](bool ok, const std::string& e, const std::string& j, int tag, double work) {
+                      r.ok = ok, r.err = e, r.job = j, r.tag = tag, r.work = work, ++r.calls;
+                    });
+}
+}  // namespace
+
+TEST(rx_target_compact) {
+  CHECK_EQ(rx::target_from_hex("f3220000"), 0xFFFFFFFFFFFFFFFFull / (0xFFFFFFFFull / 0x22f3ull));
+}
+TEST(rx_target_8byte) { CHECK_EQ(rx::target_from_hex("0000000000ffffff"), 0xffffff0000000000ull); }
+TEST(rx_target_bad) {
+  CHECK_EQ(rx::target_from_hex("abc"), 0ull);
+  CHECK_EQ(rx::target_from_hex("zz220000"), 0ull);
+  CHECK_EQ(rx::target_from_hex("00000000"), 0ull);
+}
+TEST(rx_meets_le_top8) {
+  std::array<uint8_t, 32> h{};
+  h[31] = 0x01;
+  CHECK(rx::meets(h, 0x0200000000000000ull));
+  CHECK(!rx::meets(h, 0x0100000000000000ull));
+}
+TEST(rx_parse_job_fields) {
+  rx::Job job;
+  CHECK(rx_parse_job(rx_job_json("abc", R"(,"algo":"rx/0")"), job));
+  CHECK_EQ(job.blob.size(), size_t(76));
+  CHECK_EQ(job.id, std::string("abc"));
+  CHECK_EQ(job.height, uint64_t(3300000));
+  CHECK_EQ(job.target, rx::target_from_hex("f3220000"));
+  CHECK_EQ(int(job.seed[0]), 0x8b);
+  CHECK_EQ(int(job.seed[31]), 0x6d);
+}
+TEST(rx_parse_job_rejects_missing_seed) {
+  rx::Job job;
+  CHECK(!rx_parse_job(R"({"blob":")" + std::string(152, '1') + R"(","job_id":"a","target":"f3220000"})", job));
+}
+TEST(rx_parse_job_rejects_other_algo) {
+  rx::Job job;
+  CHECK(!rx_parse_job(rx_job_json("a", R"(,"algo":"rx/wow")"), job));
+}
+TEST(rx_parse_job_rejects_short_blob) {
+  rx::Job job;
+  CHECK(!rx_parse_job(R"({"blob":")" + std::string(84, '1') + R"(","job_id":"a","target":"f3220000","seed_hash":")" +
+                          kSeed64 + R"("})",
+                      job));
+}
+TEST(monero_pool_login_line) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  const std::string line = pool.login_line();
+  CHECK(has(line, "\"algo\":[\"rx/0\"]"));
+  CHECK(has(line, "\"method\":\"login\""));
+  CHECK(has(line, "\"login\":\"W.rig\""));
+  CHECK(has(line, "\"agent\":\"X-Miner/"));
+}
+TEST(monero_pool_login_result_gives_job) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"jsonrpc":"2.0","error":null,"result":{"id":"s1","job":)" + rx_job_json("abc") +
+                            R"(,"status":"OK","extensions":["keepalive"]}})");
+  rx::Job j;
+  uint64_t v = 0;
+  CHECK(pool.job(j, v));
+  CHECK_EQ(j.id, std::string("abc"));
+}
+TEST(monero_pool_submit_format) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  rx::Share s;
+  s.job_id = "abc";
+  s.nonce = 0x12345678;
+  s.hash[0] = 0xab;
+  pool.submit(s, 7);
+  auto out = pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(1));
+  if (out.empty()) return;
+  CHECK(has(out[0], "\"nonce\":\"78563412\""));
+  CHECK(has(out[0], "\"id\":\"s1\""));
+  CHECK(has(out[0], "\"job_id\":\"abc\""));
+  CHECK(has(out[0], "\"result\":\"ab" + std::string(62, '0') + "\""));
+  CHECK(has(out[0], "\"method\":\"submit\""));
+}
+TEST(monero_pool_job_notify_replaces) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  rx::Job j;
+  uint64_t v1 = 0, v2 = 0;
+  CHECK(pool.job(j, v1));
+  pool.handle_line_for_test(R"({"jsonrpc":"2.0","method":"job","params":)" + rx_job_json("def") + "}");
+  CHECK(pool.job(j, v2));
+  CHECK_EQ(j.id, std::string("def"));
+  CHECK(v2 > v1);
+}
+TEST(monero_pool_seedless_job_not_taken) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  pool.handle_line_for_test(R"({"jsonrpc":"2.0","method":"job","params":{"blob":")" + std::string(152, '1') +
+                            R"(","job_id":"nos","target":"f3220000"}})");
+  rx::Job j;
+  uint64_t v = 0;
+  CHECK(pool.job(j, v));
+  CHECK_EQ(j.id, std::string("abc"));
+}
+TEST(monero_pool_accept_credits_work) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  rx::Share s;
+  s.job_id = "abc";
+  pool.submit(s, 3);
+  auto out = pool.take_outbox_for_test();
+  CHECK_EQ(out.size(), size_t(1));
+  if (out.empty()) return;
+  const int id = nlohmann::json::parse(out[0])["id"].get<int>();
+  pool.handle_line_for_test(R"({"id":)" + std::to_string(id) + R"(,"jsonrpc":"2.0","error":null,"result":{"status":"OK"}})");
+  CHECK(r.ok);
+  CHECK_EQ(r.tag, 3);
+  CHECK_NEAR(r.work, 18446744073709551615.0 / double(rx::target_from_hex("f3220000")), 1.0);
+}
+TEST(monero_pool_reject_reported) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  rx::Share s;
+  s.job_id = "abc";
+  pool.submit(s, 1);
+  auto out = pool.take_outbox_for_test();
+  if (out.empty()) {
+    CHECK(false);
+    return;
+  }
+  const int id = nlohmann::json::parse(out[0])["id"].get<int>();
+  pool.handle_line_for_test(R"({"id":)" + std::to_string(id) +
+                            R"(,"jsonrpc":"2.0","error":{"code":-1,"message":"Low difficulty share"}})");
+  CHECK(!r.ok);
+  CHECK_EQ(r.err, std::string("Low difficulty share"));
+}
+TEST(monero_pool_nicehash_extension_marks_jobs) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") +
+                            R"(,"status":"OK","extensions":["keepalive","nicehash"]}})");
+  rx::Job j;
+  uint64_t v = 0;
+  CHECK(pool.job(j, v));
+  CHECK(j.nicehash);
+  RxResults r2;
+  auto plain = make_rx_pool(r2);
+  plain.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  CHECK(plain.job(j, v));
+  CHECK(!j.nicehash);
+}
+// Kryptex answers "keepalived" without advertising the extension: send it anyway after 60 s of silence, so the
+// 3-minute watchdog does not drop a healthy link between Monero blocks.
+TEST(monero_pool_keepalive_without_extension) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  CHECK(pool.idle_line(30).empty());
+  const std::string ka = pool.idle_line(61);
+  CHECK(has(ka, "\"method\":\"keepalived\""));
+  CHECK(has(ka, "\"id\":\"s1\""));
+  CHECK_EQ(pool.idle_limit_s(), 180);
+}
+TEST(monero_pool_keepalive_reply_is_not_a_share) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  const int id = nlohmann::json::parse(pool.idle_line(61))["id"].get<int>();
+  pool.handle_line_for_test(R"({"id":)" + std::to_string(id) + R"(,"result":{"status":"KEEPALIVED"},"error":null})");
+  CHECK_EQ(r.calls, 0);
+  CHECK(!pool.idle_line(61).empty());
+}
+TEST(monero_pool_keepalive_error_disables_it) {
+  RxResults r;
+  auto pool = make_rx_pool(r);
+  pool.handle_line_for_test(R"({"id":1,"result":{"id":"s1","job":)" + rx_job_json("abc") + R"(,"status":"OK"}})");
+  const int id = nlohmann::json::parse(pool.idle_line(61))["id"].get<int>();
+  pool.handle_line_for_test(R"({"id":)" + std::to_string(id) +
+                            R"(,"error":{"code":-1,"message":"Unknown method"}})");
+  CHECK_EQ(r.calls, 0);
+  CHECK(pool.idle_line(61).empty());
+  CHECK_EQ(pool.idle_limit_s(), 600);  // no keepalive answers: allow long gaps between Monero blocks
+}

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0c (2026-12-04)
+
+- CPU mining: `--algorithm randomx` (aliases `rx/0`, `monero`, `xmr`) mines Monero on the CPU.
+  - RandomX library (tevador, v2.0.1, BSD-3): one shared 2 GB dataset, one VM per thread, JIT and hardware
+    AES. Every share is a full RandomX hash; `--selftest` checks the library against its reference vector.
+  - Zen 5 with AVX-512: the JIT compiles each program once per rounding mode and switches copies instead of
+    rewriting MXCSR (+4% at one thread per core, +1% with SMT); other CPUs run the reference code unchanged.
+  - Speed vs XMRig 6.27.0 without its MSR mod: Ryzen 7 9800X3D 11.81 vs 12.15 kH/s at 16 threads (-2.8%), 7.11 vs
+    7.11 kH/s at 8 threads; Ryzen 9 5900X 10.67 vs 11.06 kH/s (-3.5%).
+  - New options: `--cpu-threads`, `--cpu-affinity`, `--cpu-priority` (default idle), `--cpu-huge-pages`, and
+    `--disable-cpu` / `--disable-gpu`.
+  - Large pages when the OS already allows them, with a one-line hint when it does not; normal pages otherwise.
+  - A new seed rebuilds the dataset once (1-3 s), never while a thread hashes.
+  - Runs without any GPU or GPU driver (CPU-only machines, VPS).
+  - Monero pools with the XMRig-style protocol (Kryptex `xmr-us.kryptex.network:7029` tested: 2 h live, 63
+    accepted / 0 rejected). A keepalive goes out after 60 s without traffic even when the pool does not list the
+    extension, so long gaps between Monero blocks do not drop the connection. 1% dev fee.
+  - The console shows a CPU row; the API marks each device `"type": "gpu"` or `"cpu"`; HiveOS reports the CPU row
+    with no PCI bus and reserves huge pages for RandomX when RAM allows.
+  - New `start-monero-kryptex.bat` / `.sh` launchers (API port 21551, so they run next to a GPU launcher).
+  - `--selftest` prints a CPU line first; on a machine without a GPU it passes on the CPU line alone; `--disable-cpu`
+    skips it.
+- `--list-algorithms` lists CPU algorithms in their own section.
+
 ## 0.6.0b (2026-12-03)
 
 - NEB TESS blocks faster again. RTX 3060 at 100 W: 282 -> 357 MH/s. RX 9070 XT at 70%: 1.08 -> 1.11 GH/s.

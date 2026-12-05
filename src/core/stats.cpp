@@ -13,6 +13,11 @@ void Stats::set_name(int dev, std::string name, int bus) {
   devs_.at(dev).bus = bus;
 }
 
+void Stats::set_type(int dev, std::string type) {
+  std::lock_guard<std::mutex> lk(mu_);
+  devs_.at(dev).type = std::move(type);
+}
+
 void Stats::set_group(int dev, int group, const std::string& group_name, int unit) {
   std::lock_guard<std::mutex> lk(mu_);
   devs_.at(dev).group = group;
@@ -114,6 +119,7 @@ Snapshot Stats::snapshot() const {
     ds.unit = d.unit >= 0 ? d.unit : static_cast<int>(i);
     ds.group = d.group;
     ds.name = d.name;
+    ds.type = d.type;
     ds.bus = d.bus;
     ds.hr_now = rate(d.samples, now, 10);
     ds.hr_1m = rate(d.samples, now, 60);
